@@ -1,4 +1,4 @@
-import type { AppRole, AuditLog, GpsPoint, JobCode, JobSite, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, ScopeBuilderData, ScopeBuilderItem, ScopeBuilderProject, ScopeBuilderSection, TimeEntry, TimesheetApproval } from '../domain/types';
+import type { AppRole, AuditLog, GpsPoint, JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, ScopeBuilderData, ScopeBuilderItem, ScopeBuilderProject, ScopeBuilderSection, TimeEntry, TimesheetApproval } from '../domain/types';
 
 export interface PasskeySupport {
   isSupported: boolean;
@@ -56,6 +56,9 @@ export interface TimeClockService {
     userId?: string;
     weekStart?: string;
   }): Promise<TimesheetApproval[]>;
+  listOvertimeReassignments(): Promise<OvertimeReassignment[]>;
+  createOvertimeReassignment(params: { userId: string; sourceEntryId: string; targetJobCodeId: string; hours: number; reason: string }): Promise<OvertimeReassignment>;
+  deleteOvertimeReassignment(params: { reassignmentId: string }): Promise<void>;
   getPayPeriodSettings(): Promise<PayPeriodSettings>;
   getOpenWorkEntry(userId: string): Promise<TimeEntry | null>;
   getOpenBreakEntry(userId: string): Promise<TimeEntry | null>;

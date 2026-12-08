@@ -4,7 +4,7 @@ import type { GpsPoint, JobCode, JobSite, PayPeriodSettings, PayrollGrossUpMulti
 import { defaultPayPeriodSettings, normalizePayPeriodSettings } from '../hooks/usePayPeriodSettings';
 import { getBrowserPasskeySupport } from '../utils/passkeys';
 import { createSupabaseBrowserClient } from './supabase/client';
-import { mapAuditLog, mapJobCode, mapJobSite, mapProfile, mapScopeBuilderData, mapScopeBuilderProject, mapTimeEntry, mapTimesheetApproval, type AuditLogRow, type JobCodeRow, type JobSiteRow, type ProfileRow, type ScopeBuilderItemRow, type ScopeBuilderProjectRow, type ScopeBuilderSectionRow, type TimeEntryRow, type TimesheetApprovalRow } from './supabase/mappers';
+import { mapAuditLog, mapJobCode, mapJobSite, mapOvertimeReassignment, mapProfile, mapScopeBuilderData, mapScopeBuilderProject, mapTimeEntry, mapTimesheetApproval, type AuditLogRow, type JobCodeRow, type JobSiteRow, type OvertimeReassignmentRow, type ProfileRow, type ScopeBuilderItemRow, type ScopeBuilderProjectRow, type ScopeBuilderSectionRow, type TimeEntryRow, type TimesheetApprovalRow } from './supabase/mappers';
 import type { AdminTimeClockService, PasskeyInfo, ScopeBuilderSaveInput } from './TimeClockService';
 
 type SupabaseResponse<T> = {
@@ -521,6 +521,43 @@ export class SupabaseTimeClockService implements AdminTimeClockService {
       'Unable to update job code.',
     );
     return mapJobCode(row);
+  }
+
+  async listOvertimeReassignments() {
+    if (!(await this.hasSession())) return [];
+    const rows = unwrap(
+      await this.client.from('overtime_reassignments').select('*').order('created_at', { ascending: true }) as SupabaseResponse<OvertimeReassignmentRow[]>,
+      'Unable to load overtime reassignments.',
+    );
+    return rows.map(mapOvertimeReassignment);
+  }
+
+  async createOvertimeReassignment({ userId, sourceEntryId, targetJobCodeId, hours, reason }: { userId: string; sourceEntryId: string; targetJobCodeId: string; hours: number; reason: string }) {
+    await this.assertAdmin();
+    // The database validates the shift, the target job and the approval lock,
+    // records who made it, writes the audit row and sets the shift's marker.
+    const row = unwrap(
+      await this.client
+        .from('overtime_reassignments')
+        .insert({ user_id: userId, source_entry_id: sourceEntryId, target_job_code_id: targetJobCodeId, hours, reason: reason.trim() })
+        .select('*')
+        .single() as SupabaseResponse<OvertimeReassignmentRow>,
+      'Unable to reassign overtime.',
+    );
+    return mapOvertimeReassignment(row);
+  }
+
+  async deleteOvertimeReassignment({ reassignmentId }: { reassignmentId: string }) {
+    await this.assertAdmin();
+    unwrap(
+      await this.client
+        .from('overtime_reassignments')
+        .delete()
+        .eq('id', reassignmentId)
+        .select('id')
+        .single() as SupabaseResponse<{ id: string }>,
+      'Unable to undo overtime reassignment.',
+    );
   }
 
   async approveTimesheet({ userId, weekStart, weekEnd, approvedBy }: { userId: string; weekStart: string; weekEnd: string; approvedBy: string }) {

@@ -348,3 +348,175 @@ describe('paid lunch 7-minute grace', () => {
     expect(computeTimeSummary(day('2026-10-14', 443), paidBreakProfile, overtimeSettings(), now).paidBreakHours).toBeCloseTo(0, 2);
   });
 });
+
+describe('overtime reassignment', () => {
+  const now = new Date('2026-06-10T12:00:00.000Z');
+  // Legacy-era week (48h threshold): 4 x 10h on job-other, then 12h on job-qa0358 -> 4h OT on Friday.
+  function week() {
+    resetEntrySequence();
+    const days = ['2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04'].map((day, index) => workEntry({ id: `other-${index}`, jobCodeId: 'job-other', clockIn: `${day}T11:00:00.000Z`, hours: 10 }));
+    const friday = workEntry({ id: 'friday', jobCodeId: 'job-qa0358', clockIn: '2026-06-05T11:00:00.000Z', hours: 12 });
+    return { entries: [...days, friday], friday, thursday: days[3] };
+  }
+  const reassignment = (hours: number, targetJobCodeId = 'job-other') => ({
+    id: 'r1', userId: employeeProfile.id, sourceEntryId: 'friday', targetJobCodeId, hours, reason: 'Test', createdAt: '2026-06-06T12:00:00.000Z',
+  });
+
+  it('moves overtime to the latest shift on the target job without changing paid hours', () => {
+    const { entries, friday, thursday } = week();
+    const before = computeEntryHours(entries, profilesById(), overtimeSettings(48), now);
+    expect(before.byEntryId.get(friday.id)?.otHours).toBeCloseTo(4, 5);
+
+    const result = computeEntryHours(entries, profilesById(), overtimeSettings(48), now, [reassignment(3)]);
+    const fri = result.byEntryId.get(friday.id)!;
+    const thu = result.byEntryId.get(thursday.id)!;
+    expect(fri.otHours).toBeCloseTo(1, 5);
+    expect(fri.regularHours).toBeCloseTo(11, 5);
+    expect(fri.otReassignedOutHours).toBeCloseTo(3, 5);
+    expect(thu.otHours).toBeCloseTo(3, 5);
+    expect(thu.regularHours).toBeCloseTo(7, 5);
+    expect(thu.otReassignedInHours).toBeCloseTo(3, 5);
+    expect(fri.paidHours).toBeCloseTo(12, 5);
+    expect(thu.paidHours).toBeCloseTo(10, 5);
+    expect(result.reassignments.get('r1')).toEqual({ requestedHours: 3, appliedHours: 3, needsReview: false });
+  });
+
+  it('never changes the employee totals or gross pay', () => {
+    const { entries } = week();
+    const plain = computeTimeSummary(entries, employeeProfile, overtimeSettings(48), now);
+    const totalsWith = computeEntryHours(entries, profilesById(), overtimeSettings(48), now, [reassignment(3)]);
+    const ot = [...totalsWith.byEntryId.values()].reduce((sum, hours) => sum + hours.otHours, 0);
+    const regular = [...totalsWith.byEntryId.values()].reduce((sum, hours) => sum + hours.regularHours, 0);
+    expect(ot).toBeCloseTo(plain.overtimeHours, 2);
+    expect(regular).toBeCloseTo(plain.regularHours, 2);
+  });
+
+  it('caps at the overtime the shift carries and flags the shortfall', () => {
+    const { entries, friday } = week();
+    const result = computeEntryHours(entries, profilesById(), overtimeSettings(48), now, [reassignment(6)]);
+    expect(result.byEntryId.get(friday.id)?.otHours).toBeCloseTo(0, 5);
+    expect(result.reassignments.get('r1')).toMatchObject({ requestedHours: 6, appliedHours: 4, needsReview: true });
+  });
+
+  it('applies nothing when the target job was not worked in the same overtime pool', () => {
+    const { entries, friday } = week();
+    const result = computeEntryHours(entries, profilesById(), overtimeSettings(48), now, [reassignment(2, 'job-elsewhere')]);
+    expect(result.byEntryId.get(friday.id)?.otHours).toBeCloseTo(4, 5);
+    expect(result.reassignments.get('r1')).toMatchObject({ appliedHours: 0, needsReview: true });
+  });
+
+  it('moves labour cost between jobs while the total stays the same', () => {
+    const { entries } = week();
+    const base = { entries, profiles: [employeeProfile], jobSites, jobCodes, grossUpSchedule: [], overtimeSettings: overtimeSettings(48), now };
+    const plain = buildLabourCostBreakdown(base);
+    const moved = buildLabourCostBreakdown({ ...base, otReassignments: [reassignment(3)] });
+    expect(moved.grossPay).toBeCloseTo(plain.grossPay, 2);
+    expect(moved.overtimeHours).toBeCloseTo(plain.overtimeHours, 2);
+    const otByJob = (breakdown: typeof plain) => new Map(breakdown.properties.flatMap((property) => property.jobs.map((job) => [job.jobCodeId, job.otHours] as const)));
+    expect(otByJob(moved).get('job-other')).toBeCloseTo(3, 2);
+    expect(otByJob(moved).get('job-qa0358')).toBeCloseTo(1, 2);
+  });
+});
+
+describe('overtime reassignment chaining', () => {
+  it('never moves overtime a shift only received from another reassignment', () => {
+    resetEntrySequence();
+    const days = ['2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04'].map((day, index) => workEntry({ id: `other-${index}`, jobCodeId: 'job-other', clockIn: `${day}T11:00:00.000Z`, hours: 10 }));
+    const friday = workEntry({ id: 'friday', jobCodeId: 'job-qa0358', clockIn: '2026-06-05T11:00:00.000Z', hours: 12 });
+    const first = { id: 'r1', userId: employeeProfile.id, sourceEntryId: 'friday', targetJobCodeId: 'job-other', hours: 3, reason: 'A', createdAt: '2026-06-06T12:00:00.000Z' };
+    // Thursday (other-3) now holds 3h of received OT and no OT of its own.
+    const chained = { id: 'r2', userId: employeeProfile.id, sourceEntryId: 'other-3', targetJobCodeId: 'job-qa0358', hours: 3, reason: 'B', createdAt: '2026-06-06T13:00:00.000Z' };
+    const result = computeEntryHours([...days, friday], new Map([[employeeProfile.id, employeeProfile]]), overtimeSettings(48), new Date('2026-06-10T12:00:00.000Z'), [first, chained]);
+    expect(result.reassignments.get('r2')).toMatchObject({ appliedHours: 0, needsReview: true });
+    expect(result.byEntryId.get('friday')?.otHours).toBeCloseTo(1, 5);
+    expect(result.byEntryId.get('other-3')?.otHours).toBeCloseTo(3, 5);
+  });
+});
+
+describe('overtime reassignment after the source shift changes job', () => {
+  it('flags it for review instead of silently netting to zero', () => {
+    resetEntrySequence();
+    const days = ['2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04'].map((day, index) => workEntry({ id: `d-${index}`, jobCodeId: 'job-other', clockIn: `${day}T11:00:00.000Z`, hours: 10 }));
+    const friday = workEntry({ id: 'fri', jobCodeId: 'job-other', clockIn: '2026-06-05T11:00:00.000Z', hours: 12 });
+    const reassignment = { id: 'r', userId: employeeProfile.id, sourceEntryId: 'fri', targetJobCodeId: 'job-other', hours: 2, reason: 'Made before the job edit', createdAt: '2026-06-06T12:00:00.000Z' };
+    const result = computeEntryHours([...days, friday], new Map([[employeeProfile.id, employeeProfile]]), overtimeSettings(48), new Date('2026-06-10T12:00:00.000Z'), [reassignment]);
+    expect(result.reassignments.get('r')).toMatchObject({ appliedHours: 0, needsReview: true });
+    expect(result.byEntryId.get('fri')?.otHours).toBeCloseTo(4, 5);
+  });
+});
+
+describe('overtime reassignment keeps rounded payroll totals exact', () => {
+  // Deterministic pseudo-random generator so failures are reproducible.
+  function rng(seed: number) {
+    let state = seed;
+    return () => {
+      state = (state * 1103515245 + 12345) % 2147483648;
+      return state / 2147483648;
+    };
+  }
+  const round2 = (value: number) => Math.round(value * 100) / 100;
+  const jobs = ['job-qa0358', 'job-other', 'job-elsewhere'];
+
+  it('leaves the rounded regular, overtime and total hours unchanged across 500 random weeks', () => {
+    const now = new Date('2026-06-20T12:00:00.000Z');
+    for (let seed = 1; seed <= 500; seed += 1) {
+      const random = rng(seed);
+      resetEntrySequence();
+      const entries = ['2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04', '2026-06-05', '2026-06-06'].flatMap((day, dayIndex) => {
+        const shifts = 1 + Math.floor(random() * 2);
+        let start = new Date(`${day}T11:00:00.000Z`).getTime();
+        return Array.from({ length: shifts }, (_, shiftIndex) => {
+          const minutes = 120 + Math.floor(random() * 420);
+          const entry = workEntry({ id: `s${seed}-${dayIndex}-${shiftIndex}`, jobCodeId: jobs[Math.floor(random() * jobs.length)], clockIn: new Date(start).toISOString(), hours: minutes / 60 });
+          start += minutes * 60_000;
+          return entry;
+        });
+      });
+      const plain = computeEntryHours(entries, profilesById(), overtimeSettings(48), now);
+      const sources = entries.filter((entry) => (plain.byEntryId.get(entry.id)?.otHours ?? 0) > 0.01);
+      const reassignments = sources.slice(0, 2).map((source, index) => ({
+        id: `r${seed}-${index}`,
+        userId: employeeProfile.id,
+        sourceEntryId: source.id,
+        targetJobCodeId: jobs.find((job) => job !== source.jobCodeId)!,
+        hours: round2(0.01 + random() * 6),
+        reason: 'Fuzz',
+        createdAt: `2026-06-10T12:00:0${index}.000Z`,
+      }));
+      const moved = computeEntryHours(entries, profilesById(), overtimeSettings(48), now, reassignments);
+
+      // Mirrors the reports: round each shift to hundredths, then add.
+      const totals = (result: typeof plain) => {
+        let regular = 0;
+        let ot = 0;
+        entries.forEach((entry) => {
+          const hours = result.byEntryId.get(entry.id)!;
+          regular += round2(hours.regularHours);
+          ot += round2(hours.otHours);
+          expect(hours.regularHours).toBeGreaterThanOrEqual(-1e-9);
+          expect(hours.otHours).toBeGreaterThanOrEqual(-1e-9);
+        });
+        return { regular: round2(regular), ot: round2(ot) };
+      };
+      expect(totals(moved), `seed ${seed}`).toEqual(totals(plain));
+      entries.forEach((entry) => {
+        expect(round2(moved.byEntryId.get(entry.id)!.paidHours)).toBe(round2(plain.byEntryId.get(entry.id)!.paidHours));
+      });
+      // Every applied move is a whole number of hundredths.
+      moved.reassignments.forEach((result) => {
+        expect(Math.abs(result.appliedHours * 100 - Math.round(result.appliedHours * 100))).toBeLessThan(1e-6);
+      });
+    }
+  });
+});
+
+describe('overtime reassignment after the source shift changes employee', () => {
+  it('applies nothing and flags it for review', () => {
+    resetEntrySequence();
+    const shift = { ...workEntry({ id: 'moved', clockIn: '2026-06-05T11:00:00.000Z', hours: 12 }), userId: 'someone-else' };
+    const reassignment = { id: 'r', userId: employeeProfile.id, sourceEntryId: 'moved', targetJobCodeId: 'job-other', hours: 2, reason: 'Made before the employee edit', createdAt: '2026-06-06T12:00:00.000Z' };
+    const result = computeEntryHours([shift], new Map([[employeeProfile.id, employeeProfile], ['someone-else', { ...employeeProfile, id: 'someone-else' }]]), overtimeSettings(8), new Date('2026-06-10T12:00:00.000Z'), [reassignment]);
+    expect(result.reassignments.get('r')).toMatchObject({ appliedHours: 0, needsReview: true });
+    expect(result.byEntryId.get('moved')?.otReassignedOutHours).toBe(0);
+  });
+});

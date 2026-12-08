@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { JobCode, JobSite, PayPeriodSettings, Profile, TimeEntry, TimesheetApproval } from '../domain/types';
+import type { JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, Profile, TimeEntry, TimesheetApproval } from '../domain/types';
 import { getPayPeriodDays, getPayPeriodForDate } from '../hooks/usePayPeriodSettings';
 import type { AdminTimeClockService } from '../services/TimeClockService';
 import { getEntryGpsVerification, googleMapsCoordinatesUrl, gpsDistanceMeters, isSelectableJobCode, jobDisplayName, jobDisplayNameById, jobSiteById } from '../utils/jobs';
-import { computeTimeSummary, type TimeSummary } from '../utils/timecardHours';
+import { computeEntryHours, computeTimeSummary, getOvertimeBucket, ownOtHours, type EntryHours, type OvertimeReassignmentResult, type TimeSummary } from '../utils/timecardHours';
 import { buildSplitPlan, buildSplitSavePlan, findBreaksCrossingSplits, type SplitDividerDraft, type SplitSegment } from '../utils/splitEntry';
 import { addDaysToDateKey, formatAtlanticDate, formatAtlanticDateTime, formatAtlanticDateTimeInput, formatAtlanticTime, formatDurationCompact, getAtlanticDateKey, getEntryDurationHours, groupEntriesByAtlanticDate, parseAtlanticDateTimeInput } from '../utils/time';
 import { buildTimesheetWeeks, getDisplayTimesheetWeeks, type TimesheetWeek } from '../utils/timesheetPeriods';
@@ -16,6 +16,7 @@ interface AdminTimesheetsProps {
   jobCodes: JobCode[];
   entries: TimeEntry[];
   approvals: TimesheetApproval[];
+  otReassignments: OvertimeReassignment[];
   payPeriodSettings: PayPeriodSettings;
   service: AdminTimeClockService;
   initialEmployeeId?: string;
@@ -24,7 +25,7 @@ interface AdminTimesheetsProps {
 
 type AdminTimesheetView = 'summary' | 'punch-log';
 
-export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, entries, approvals, payPeriodSettings, service, initialEmployeeId, onDataChange }: AdminTimesheetsProps) {
+export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, entries, approvals, otReassignments, payPeriodSettings, service, initialEmployeeId, onDataChange }: AdminTimesheetsProps) {
   const employees = profiles.filter((profile) => profile.role === 'employee');
   const [selectedEmployeeId, setSelectedEmployeeId] = useState(() => {
     // Land on someone with hours in the current period instead of whoever sorts first overall.
@@ -40,6 +41,7 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
   const [periodStart, setPeriodStart] = useState(currentPeriod.start);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
   const [splittingEntryId, setSplittingEntryId] = useState<string | null>(null);
+  const [reassigningEntryId, setReassigningEntryId] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
   const [viewMode, setViewMode] = useState<AdminTimesheetView>('summary');
   const [error, setError] = useState<string | null>(null);
@@ -72,6 +74,26 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
   const profileById = useMemo(() => new Map(profiles.map((profile) => [profile.id, profile])), [profiles]);
   const editingEntry = entries.find((entry) => entry.id === editingEntryId) ?? null;
   const splittingEntry = entries.find((entry) => entry.id === splittingEntryId) ?? null;
+  const reassigningEntry = entries.find((entry) => entry.id === reassigningEntryId) ?? null;
+  // Per-shift regular/overtime split for this pay period, with admin overtime
+  // reassignments applied. Pay-period totals above are unaffected by reassignments.
+  const employeeReassignments = useMemo(
+    () => (employee ? otReassignments.filter((reassignment) => reassignment.userId === employee.id) : []),
+    [employee, otReassignments],
+  );
+  const profileEntryKey = profileEntries.map((entry) => `${entry.id}:${entry.clockIn}:${entry.clockOut ?? ''}:${entry.jobCodeId ?? ''}`).join('|');
+  const entryHoursResult = useMemo(
+    () => (employee ? computeEntryHours(profileEntries, new Map([[employee.id, employee]]), payPeriodSettings, new Date(), employeeReassignments) : null),
+    // profileEntryKey stands in for profileEntries, which is rebuilt every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [employee, employeeReassignments, payPeriodSettings, profileEntryKey],
+  );
+  const reassignmentsBySourceId = new Map<string, Array<{ reassignment: OvertimeReassignment; result?: OvertimeReassignmentResult }>>();
+  employeeReassignments.forEach((reassignment) => {
+    const list = reassignmentsBySourceId.get(reassignment.sourceEntryId) ?? [];
+    list.push({ reassignment, result: entryHoursResult?.reassignments.get(reassignment.id) });
+    reassignmentsBySourceId.set(reassignment.sourceEntryId, list);
+  });
   const periodApproval = employee ? approvals.find((approval) => approval.userId === employee.id && approval.weekStart === periodStart) : null;
   const isPeriodApproved = periodApproval?.status === 'approved';
 
@@ -95,6 +117,7 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
   useEffect(() => {
     setEditingEntryId(null);
     setSplittingEntryId(null);
+    setReassigningEntryId(null);
     setManualOpen(false);
   }, [selectedEmployeeId, periodStart]);
 
@@ -123,7 +146,7 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
 
   useEffect(() => {
     setModalError(null);
-  }, [editingEntryId, manualOpen]);
+  }, [editingEntryId, manualOpen, reassigningEntryId]);
 
   // Breaks whose start is not inside any work entry (possible after an admin
   // override). Flagged on the timesheet so they are not left that way by accident.
@@ -257,8 +280,15 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
                               profileById={profileById}
                               isPeriodApproved={isPeriodApproved}
                               isStrandedBreak={strandedBreakIds.has(entry.id)}
+                              hours={entryHoursResult?.byEntryId.get(entry.id) ?? null}
+                              reassignments={reassignmentsBySourceId.get(entry.id) ?? []}
+                              jobLabel={(jobCodeId) => jobDisplayNameById(jobCodeId, jobById, siteById)}
+                              canReassignOt={employee?.workerType !== 'contractor'}
+                              isBusy={isBusy}
                               onEdit={() => setEditingEntryId(entry.id)}
                               onSplit={() => setSplittingEntryId(entry.id)}
+                              onReassignOt={() => setReassigningEntryId(entry.id)}
+                              onUndoReassignment={(reassignmentId) => runAction(() => service.deleteOvertimeReassignment({ reassignmentId }))}
                             />
                           ))}
                         </div>
@@ -319,6 +349,23 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
           })}
         />
       )}
+      {reassigningEntry && employee && !isPeriodApproved && entryHoursResult && (
+        <ReassignOtModal
+          key={reassigningEntry.id}
+          entry={reassigningEntry}
+          availableOtHours={ownOtHours(entryHoursResult.byEntryId.get(reassigningEntry.id))}
+          targetJobs={reassignTargetJobs(reassigningEntry, profileEntries, employee, payPeriodSettings, jobById, entryHoursResult.byEntryId)}
+          jobLabel={(jobCodeId) => jobDisplayNameById(jobCodeId, jobById, siteById)}
+          isBusy={isBusy}
+          error={modalError?.source === 'reassign' ? modalError.message : null}
+          onFieldsChange={() => setModalError(null)}
+          onCancel={() => { setError(null); setReassigningEntryId(null); }}
+          onSave={(values) => runModalAction('reassign', async () => {
+            await service.createOvertimeReassignment({ userId: reassigningEntry.userId, sourceEntryId: reassigningEntry.id, ...values });
+            setReassigningEntryId(null);
+          })}
+        />
+      )}
       {manualOpen && employee && !isPeriodApproved && <ManualEntryForm employee={employee} jobSites={jobSites} jobCodes={selectableJobCodes} isBusy={isBusy} error={modalError?.source === 'save' ? modalError.message : null} onCancel={() => { setError(null); setManualOpen(false); }} onSave={(values) => runModalAction('save', async () => { await service.createManualEntry({ ...values, userId: employee.id, createdBy: adminProfile.id }); setManualOpen(false); })} />}
     </section>
   );
@@ -359,10 +406,24 @@ function TimesheetEntryCard({
   profileById,
   isPeriodApproved,
   isStrandedBreak,
+  hours,
+  reassignments,
+  jobLabel,
+  canReassignOt,
+  isBusy,
   onEdit,
   onSplit,
+  onReassignOt,
+  onUndoReassignment,
 }: {
   isStrandedBreak: boolean;
+  hours: EntryHours | null;
+  reassignments: Array<{ reassignment: OvertimeReassignment; result?: OvertimeReassignmentResult }>;
+  jobLabel: (jobCodeId: string) => string;
+  canReassignOt: boolean;
+  isBusy: boolean;
+  onReassignOt: () => void;
+  onUndoReassignment: (reassignmentId: string) => void;
   entry: TimeEntry;
   jobById: Map<string, JobCode>;
   siteById: Map<string, JobSite>;
@@ -372,6 +433,11 @@ function TimesheetEntryCard({
   onSplit: () => void;
 }) {
   const canSplit = entry.eventType === 'work' && Boolean(entry.clockOut);
+  const otHours = hours?.otHours ?? 0;
+  // Only a shift's own overtime can be reassigned; overtime it received from
+  // another shift is undone from that shift instead, so moves never chain.
+  const inHours = hours?.otReassignedInHours ?? 0;
+  const canReassign = canReassignOt && canSplit && ownOtHours(hours) > OT_DISPLAY_THRESHOLD_HOURS;
   return (
     <div className="grid grid-cols-1 gap-3 rounded-md bg-card-alt p-3 sm:grid-cols-[minmax(0,1fr)_auto]" data-entry-id={entry.id}>
       <div className="min-w-0">
@@ -385,6 +451,22 @@ function TimesheetEntryCard({
         </div>
         {entry.notes && <p className="mt-2 text-sm text-muted">{entry.notes}</p>}
         {isStrandedBreak && <p className="mt-2 rounded-md bg-warn-bg px-2 py-1 text-xs font-bold text-warning">This break is outside every work entry. Move a work entry to cover it, or edit or delete the break.</p>}
+        {entry.eventType === 'work' && (otHours > OT_DISPLAY_THRESHOLD_HOURS || inHours > OT_DISPLAY_THRESHOLD_HOURS) && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {otHours > OT_DISPLAY_THRESHOLD_HOURS && <span className="rounded-full bg-warn-bg px-2 py-1 text-xs font-bold text-warning">OT {otHours.toFixed(2)}h</span>}
+            {inHours > OT_DISPLAY_THRESHOLD_HOURS && <span className="rounded-full bg-badge-neutral px-2 py-1 text-xs font-bold text-muted">Includes {inHours.toFixed(2)}h OT reassigned from another job</span>}
+          </div>
+        )}
+        {reassignments.map(({ reassignment, result }) => (
+          <div key={reassignment.id} className={`mt-2 rounded-md px-3 py-2 text-xs font-semibold ${result?.needsReview ? 'bg-warn-bg text-warning' : 'bg-badge-neutral text-muted'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>{reassignment.hours.toFixed(2)}h OT reassigned to {jobLabel(reassignment.targetJobCodeId)}</span>
+              <button className="min-h-11 rounded-md border border-input-border px-3 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved || isBusy} aria-label={`Undo reassignment of ${reassignment.hours.toFixed(2)}h overtime to ${jobLabel(reassignment.targetJobCodeId)}`} title={isPeriodApproved ? 'Use Unlock Period before undoing a reassignment.' : 'Undo this reassignment'} onClick={() => onUndoReassignment(reassignment.id)}>Undo</button>
+            </div>
+            <p className="mt-1 font-normal">Reason: {reassignment.reason}</p>
+            {result?.needsReview && <p className="mt-1 font-bold">Needs review: only {result.appliedHours.toFixed(2)}h could be moved after later changes. Undo it and reassign again if needed.</p>}
+          </div>
+        ))}
         <GpsCue entry={entry} jobById={jobById} siteById={siteById} />
         <EntryTrustCue entry={entry} profileById={profileById} />
       </div>
@@ -392,6 +474,9 @@ function TimesheetEntryCard({
         <button className="timesheet-edit-button rounded-md border border-input-border px-4 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved} title={isPeriodApproved ? 'Use Unlock Period before editing entries.' : 'Edit entry'} onClick={onEdit}>Edit</button>
         {canSplit && (
           <button className="timesheet-edit-button rounded-md border border-input-border px-4 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved} title={isPeriodApproved ? 'Use Unlock Period before splitting entries.' : 'Split this entry across job codes'} onClick={onSplit}>Split</button>
+        )}
+        {canReassign && (
+          <button className="timesheet-edit-button rounded-md border border-input-border px-4 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved || isBusy} aria-label={`Reassign overtime from ${entry.eventType === 'break' ? 'break' : jobLabel(entry.jobCodeId ?? '')} shift`} title={isPeriodApproved ? 'Use Unlock Period before reassigning overtime.' : 'Charge this shift\'s overtime to another job'} onClick={onReassignOt}>Reassign OT</button>
         )}
       </div>
     </div>
@@ -620,7 +705,7 @@ function PunchGpsCue({ lat, lng, site }: { lat?: number | null; lng?: number | n
 
 // Exact text raised by the database (guard_work_change_preserves_breaks) and the
 // mock service when a work-entry change would leave a break outside every work entry.
-type ModalErrorSource = 'save' | 'delete';
+type ModalErrorSource = 'save' | 'delete' | 'reassign';
 
 export const STRANDED_BREAK_ERROR = 'Work entry changes cannot leave existing break entries without a containing work entry.';
 
@@ -1005,6 +1090,106 @@ function FormModal({ children, onClose }: { children: ReactNode; onClose?: () =>
       </div>
     </div>,
     document.body,
+  );
+}
+
+const OT_DISPLAY_THRESHOLD_HOURS = 0.005;
+
+// Jobs this employee worked in the same overtime pool (week, or pay period on 9x9)
+// as the shift, other than the shift's own job, with how many regular hours each
+// still has to take overtime on. A job with none left could not receive any.
+function reassignTargetJobs(entry: TimeEntry, periodEntries: TimeEntry[], employee: Profile, settings: PayPeriodSettings, jobById: Map<string, JobCode>, hoursById: Map<string, EntryHours>) {
+  const bucketKey = getOvertimeBucket(entry, employee, settings).key;
+  const capacity = new Map<string, number>();
+  periodEntries
+    .filter((candidate) => candidate.eventType === 'work' && candidate.clockOut && candidate.jobCodeId && candidate.jobCodeId !== entry.jobCodeId)
+    .filter((candidate) => getOvertimeBucket(candidate, employee, settings).key === bucketKey)
+    // periodEntries is already this pay period only, matching the calculation's same-period rule.
+    .forEach((candidate) => {
+      const jobId = candidate.jobCodeId as string;
+      capacity.set(jobId, (capacity.get(jobId) ?? 0) + (hoursById.get(candidate.id)?.regularHours ?? 0));
+    });
+  return [...capacity.entries()]
+    .filter(([jobId, regularHours]) => jobById.has(jobId) && regularHours >= 0.01)
+    .map(([jobId, regularHours]) => ({ jobId, regularHours }));
+}
+
+function ReassignOtModal({ entry, availableOtHours, targetJobs, jobLabel, isBusy, error, onFieldsChange, onCancel, onSave }: {
+  entry: TimeEntry;
+  availableOtHours: number;
+  targetJobs: Array<{ jobId: string; regularHours: number }>;
+  jobLabel: (jobCodeId: string) => string;
+  isBusy: boolean;
+  error: string | null;
+  onFieldsChange: () => void;
+  onCancel: () => void;
+  onSave: (values: { targetJobCodeId: string; hours: number; reason: string }) => void;
+}) {
+  const floorHours = (value: number) => Math.floor(value * 100 + 1e-6) / 100;
+  const [chosenJobCodeId, setTargetJobCodeId] = useState(targetJobs[0]?.jobId ?? '');
+  // If the data refreshes while the pop-up is open, fall back to a job that is still valid.
+  const targetJobCodeId = targetJobs.some((job) => job.jobId === chosenJobCodeId) ? chosenJobCodeId : targetJobs[0]?.jobId ?? '';
+  const targetCapacity = targetJobs.find((job) => job.jobId === targetJobCodeId)?.regularHours ?? 0;
+  // Never more than the shift's overtime, nor more regular hours than the target job has to swap.
+  const maxHours = floorHours(Math.min(availableOtHours, targetCapacity));
+  const [hoursText, setHoursText] = useState(maxHours.toFixed(2));
+  const [reason, setReason] = useState('');
+  const hours = Number(hoursText);
+  const hoursValid = Number.isFinite(hours) && hours > 0 && hours <= maxHours;
+  const canSave = !isBusy && Boolean(targetJobCodeId) && hoursValid && Boolean(reason.trim());
+  const change = <T,>(setter: (value: T) => void) => (value: T) => { setter(value); onFieldsChange(); };
+
+  return (
+    <FormModal onClose={onCancel}>
+      <div className="rounded-md border border-app-border bg-card shadow-soft">
+        <div className="border-b border-app-border-subtle p-4">
+          <h3 className="text-lg font-bold">Reassign OT</h3>
+          <p className="mt-1 text-sm font-semibold text-muted">{jobLabel(entry.jobCodeId ?? '')}, {formatAtlanticDateTime(entry.clockIn)} - {entry.clockOut ? formatAtlanticDateTime(entry.clockOut) : ''}</p>
+          <p className="mt-2 text-sm text-muted">This shift carries {(Math.floor(availableOtHours * 100 + 1e-6) / 100).toFixed(2)}h of overtime. Reassigning charges that overtime to another job instead. The employee's hours and pay do not change.</p>
+        </div>
+        <div className="space-y-4 p-4">
+          {targetJobs.length === 0 ? (
+            <p className="rounded-md bg-card-alt p-3 text-sm font-semibold text-muted">No other job this employee worked in the same overtime period has regular hours left to take this overtime.</p>
+          ) : (
+            <>
+              <div className="rounded-md border border-app-border-subtle bg-card-alt p-3">
+                <label className="block text-sm font-semibold text-muted">
+                  Charge the overtime to
+                  <select className="entry-form-select mt-1.5 min-h-12 w-full rounded-md border border-input-border bg-card px-3" value={targetJobCodeId} onChange={(event) => {
+                    const jobId = event.target.value;
+                    const nextCapacity = targetJobs.find((job) => job.jobId === jobId)?.regularHours ?? 0;
+                    change(setTargetJobCodeId)(jobId);
+                    const nextMax = floorHours(Math.min(availableOtHours, nextCapacity));
+                    if (!(Number(hoursText) <= nextMax)) setHoursText(nextMax.toFixed(2));
+                  }}>
+                    {targetJobs.map(({ jobId, regularHours }) => <option key={jobId} value={jobId}>{jobLabel(jobId)} ({floorHours(regularHours).toFixed(2)}h regular)</option>)}
+                  </select>
+                </label>
+                <p className="mt-2 text-xs font-semibold text-muted">Only jobs this employee worked in the same overtime period, with regular hours that can take on the overtime, are listed.</p>
+              </div>
+              <div className="rounded-md border border-app-border-subtle bg-card-alt p-3">
+                <label className="block text-sm font-semibold text-muted">
+                  Overtime hours to reassign (up to {maxHours.toFixed(2)}h)
+                  <input aria-describedby="reassign-ot-hours-error" className="mt-1.5 min-h-12 w-full rounded-md border border-input-border bg-card px-3" type="number" inputMode="decimal" min="0.01" max={maxHours} step="0.01" value={hoursText} onChange={(event) => change(setHoursText)(event.target.value)} />
+                </label>
+                {!hoursValid && hoursText !== '' && <p id="reassign-ot-hours-error" className="mt-2 text-xs font-semibold text-error-text">Enter between 0.01h and {maxHours.toFixed(2)}h.</p>}
+              </div>
+              <div className="rounded-md border border-app-border-subtle bg-card-alt p-3">
+                <label className="block text-sm font-semibold text-muted">
+                  Reason
+                  <textarea className="mt-1.5 min-h-24 w-full rounded-md border border-input-border bg-card p-3 text-base" value={reason} onChange={(event) => change(setReason)(event.target.value)} placeholder="Why this job should carry the overtime" />
+                </label>
+              </div>
+            </>
+          )}
+        </div>
+        {error && <FormErrorNotice message={error} />}
+        <div className="grid grid-cols-1 gap-2 p-4 sm:grid-cols-2">
+          <button className="min-h-12 rounded-md border border-input-border px-4 font-bold" type="button" onClick={onCancel}>Cancel</button>
+          <button className="min-h-12 rounded-md bg-accent px-4 font-bold text-white disabled:opacity-60" type="button" disabled={!canSave} onClick={() => onSave({ targetJobCodeId, hours: Math.round(hours * 100) / 100, reason: reason.trim() })}>Reassign OT</button>
+        </div>
+      </div>
+    </FormModal>
   );
 }
 

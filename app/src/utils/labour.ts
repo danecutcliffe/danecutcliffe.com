@@ -1,4 +1,4 @@
-import type { JobCode, JobSite, PayPeriodSettings, Profile, TimeEntry } from '../domain/types';
+import type { JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, Profile, TimeEntry } from '../domain/types';
 import { jobSiteById } from './jobs';
 import { addDaysToDateKey, dayDiff, getAtlanticDateKey, getEntryDurationHours } from './time';
 import { computeEntryHours, type OvertimeSettings } from './timecardHours';
@@ -23,6 +23,9 @@ export interface LabourCostJobBreakdown {
   loadedCost: number;
   payableHours: number;
   workHours: number;
+  otHours: number;
+  // Overtime hours moved onto (+) or off (-) this job by admin reassignments.
+  otMovedHours: number;
   employees: LabourCostEmployeeBreakdown[];
 }
 
@@ -59,6 +62,7 @@ interface BuildLabourCostBreakdownParams {
   grossUpSchedule: GrossUpScheduleEntry[];
   selectedJobCodeId?: string;
   overtimeSettings: OvertimeSettings;
+  otReassignments?: OvertimeReassignment[];
   now?: Date;
 }
 
@@ -75,6 +79,8 @@ interface JobAggregate {
   loadedCost: number;
   payableHours: number;
   workHours: number;
+  otHours: number;
+  otMovedHours: number;
   employees: Map<string, EmployeeAggregate>;
 }
 
@@ -100,6 +106,7 @@ export function buildLabourCostBreakdown({
   grossUpSchedule,
   selectedJobCodeId,
   overtimeSettings,
+  otReassignments = [],
   now = new Date(),
 }: BuildLabourCostBreakdownParams): LabourCostBreakdown {
   const profileById = new Map(profiles.map((profile) => [profile.id, profile]));
@@ -125,6 +132,7 @@ export function buildLabourCostBreakdown({
       profileById,
       overtimeSettings,
       now,
+      otReassignments,
     );
     unattributedBreakHours += employeeUnattributedBreakHours;
 
@@ -138,7 +146,7 @@ export function buildLabourCostBreakdown({
     // computeEntryHours), apply the entry-date gross-up multiplier, then aggregate by
     // job code. No gross-pay apportionment: a job's cost equals the hours actually
     // worked on it, so it reconciles to that job's timecard rows.
-    const jobAgg = new Map<string, { jobCodeId: string | null; grossHours: number; netHours: number; otHours: number; grossPay: number; loadedCost: number }>();
+    const jobAgg = new Map<string, { jobCodeId: string | null; grossHours: number; netHours: number; otHours: number; otMovedHours: number; grossPay: number; loadedCost: number }>();
     let employeeGrossHours = 0;
 
     includedWorkEntries.forEach((entry) => {
@@ -151,10 +159,11 @@ export function buildLabourCostBreakdown({
       const entryGrossPay = calculatePayrollGrossPay({ regularHours: hours.regularHours, overtimeHours: hours.otHours, hourlyRate: rate });
       const entryLoadedCost = calculateLoadedPayrollCost(entryGrossPay, entryMultiplier);
       const key = entry.jobCodeId ?? NO_JOB_KEY;
-      const agg = jobAgg.get(key) ?? { jobCodeId: entry.jobCodeId, grossHours: 0, netHours: 0, otHours: 0, grossPay: 0, loadedCost: 0 };
+      const agg = jobAgg.get(key) ?? { jobCodeId: entry.jobCodeId, grossHours: 0, netHours: 0, otHours: 0, otMovedHours: 0, grossPay: 0, loadedCost: 0 };
       agg.grossHours = roundHours(agg.grossHours + entryDurationHours);
       agg.netHours = roundHours(agg.netHours + entryPaidHours);
       agg.otHours = roundHours(agg.otHours + entryOtHours);
+      agg.otMovedHours = roundHours(agg.otMovedHours + roundHours(hours.otReassignedInHours) - roundHours(hours.otReassignedOutHours));
       agg.grossPay = roundMoney(agg.grossPay + entryGrossPay);
       agg.loadedCost = roundMoney(agg.loadedCost + entryLoadedCost);
       jobAgg.set(key, agg);
@@ -206,6 +215,8 @@ export function buildLabourCostBreakdown({
         currentJob.loadedCost = roundMoney(currentJob.loadedCost + jobLoadedCost);
         currentJob.payableHours = roundHours(currentJob.payableHours + jobPayableHours);
         currentJob.workHours = roundHours(currentJob.workHours + jobWorkHours);
+        currentJob.otHours = roundHours(currentJob.otHours + agg.otHours);
+        currentJob.otMovedHours = roundHours(currentJob.otMovedHours + agg.otMovedHours);
         addEmployeeContribution(currentJob.employees, profile.id, employeeName, jobGrossPay, jobLoadedCost);
       } else {
         const employees = new Map<string, EmployeeAggregate>();
@@ -217,6 +228,8 @@ export function buildLabourCostBreakdown({
           loadedCost: jobLoadedCost,
           payableHours: jobPayableHours,
           workHours: jobWorkHours,
+          otHours: agg.otHours,
+          otMovedHours: agg.otMovedHours,
           employees,
         });
       }
@@ -346,6 +359,8 @@ function mergeLabourCostBreakdowns(breakdowns: LabourCostBreakdown[]): LabourCos
           job.loadedCost = roundMoney(job.loadedCost + sourceJob.loadedCost);
           job.payableHours = roundHours(job.payableHours + sourceJob.payableHours);
           job.workHours = roundHours(job.workHours + sourceJob.workHours);
+          job.otHours = roundHours(job.otHours + sourceJob.otHours);
+          job.otMovedHours = roundHours(job.otMovedHours + sourceJob.otMovedHours);
           sourceJob.employees.forEach((employee) => {
             addEmployeeContribution(job.employees, employee.profileId, employee.employeeName, employee.grossPay, employee.loadedCost);
           });

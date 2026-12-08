@@ -1,4 +1,4 @@
-import type { JobCode, JobSite, PayPeriodSettings, Profile, TimeEntry } from '../domain/types';
+import type { JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, Profile, TimeEntry } from '../domain/types';
 import { getPayPeriodForDate } from '../hooks/usePayPeriodSettings';
 import { getAtlanticDateKey } from './time';
 import { jobDisplayNameById, jobPropertyName, jobSiteById } from './jobs';
@@ -39,6 +39,8 @@ interface BuildDetailedTimecardReportParams {
   jobSites: JobSite[];
   jobCodes: JobCode[];
   payPeriodSettings: PayPeriodSettings;
+  // Admin overtime reassignments; they move overtime between jobs, never change totals.
+  otReassignments?: OvertimeReassignment[];
   periodStart: string;
   periodEnd: string;
   /**
@@ -51,6 +53,20 @@ interface BuildDetailedTimecardReportParams {
 }
 
 interface BuildPeriodReportParams extends BuildDetailedTimecardReportParams {}
+
+const HOURS_BY_LOCATION_COLUMNS: ReportColumn[] = [
+  { key: 'description', label: 'Property / Job / Employee', width: 44 },
+  { key: 'regularHours', label: 'Reg', width: 11, format: 'hours', align: 'right' },
+  { key: 'otHours', label: 'OT', width: 11, format: 'hours', align: 'right' },
+  { key: 'estPay', label: 'Est Pay', width: 13, format: 'currency', align: 'right' },
+  { key: 'totalHours', label: 'Total', width: 11, format: 'hours', align: 'right' },
+];
+
+function withOtMovedColumn(columns: ReportColumn[], afterKey: string): ReportColumn[] {
+  const index = columns.findIndex((column) => column.key === afterKey);
+  const moved: ReportColumn = { key: 'otMoved', label: 'OT Moved', width: 11, format: 'hours', align: 'right' };
+  return [...columns.slice(0, index + 1), moved, ...columns.slice(index + 1)];
+}
 
 const DETAIL_COLUMNS: ReportColumn[] = [
   { key: 'date', label: 'Date', width: 13, format: 'date' },
@@ -80,6 +96,7 @@ export function buildDetailedTimecardReport({
   jobSites,
   jobCodes,
   payPeriodSettings,
+  otReassignments = [],
   periodStart,
   periodEnd,
   periodLabel,
@@ -93,17 +110,17 @@ export function buildDetailedTimecardReport({
     .sort((a, b) => a.clockIn.localeCompare(b.clockIn));
   const calculationEntries = contextEntries ?? entries;
   const warningScopeEntries = warningEntries ?? entries;
-  const hoursResult = computeEntryHours(calculationEntries, profileById, payPeriodSettings, now);
+  const hoursResult = computeEntryHours(calculationEntries, profileById, payPeriodSettings, now, otReassignments);
   const warningResult = warningScopeEntries === calculationEntries
     ? hoursResult
-    : computeEntryHours(warningScopeEntries, profileById, payPeriodSettings, now);
+    : computeEntryHours(warningScopeEntries, profileById, payPeriodSettings, now, otReassignments);
   const { byEntryId } = hoursResult;
 
   const rows = workEntries.map((entry) => {
     const profile = profileById.get(entry.userId);
     const job = entry.jobCodeId ? jobById.get(entry.jobCodeId) ?? null : null;
     const site = job?.jobSiteId ? siteById.get(job.jobSiteId) ?? null : null;
-    const hours = byEntryId.get(entry.id) ?? { durationHours: 0, paidBreakHours: 0, unpaidBreakHours: 0, paidHours: 0, regularHours: 0, otHours: 0, isOpen: !entry.clockOut };
+    const hours = byEntryId.get(entry.id) ?? { durationHours: 0, paidBreakHours: 0, unpaidBreakHours: 0, paidHours: 0, regularHours: 0, otHours: 0, otReassignedOutHours: 0, otReassignedInHours: 0, isOpen: !entry.clockOut };
 
     return {
       date: getAtlanticDateKey(entry.clockIn),
@@ -119,6 +136,7 @@ export function buildDetailedTimecardReport({
       unpaidBreak: roundHours(hours.unpaidBreakHours),
       regularHours: roundHours(hours.regularHours),
       otHours: roundHours(hours.otHours),
+      otMoved: roundHours(hours.otReassignedInHours - hours.otReassignedOutHours),
       paidHours: roundHours(hours.paidHours),
       gpsStatus: gpsStatus(entry),
       entryStatus: entry.clockOut ? 'Closed' : 'Open',
@@ -132,11 +150,22 @@ export function buildDetailedTimecardReport({
   const openEntries = workEntries.filter((entry) => !entry.clockOut).length;
   const openBreaks = warningScopeEntries.filter((entry) => entry.eventType === 'break' && !entry.clockOut).length;
   const missingJobCodes = workEntries.filter((entry) => !entry.jobCodeId).length;
+  const visibleWorkEntryIds = new Set(workEntries.map((entry) => entry.id));
+  // Count a broken reassignment when either side of it is in this report: its source
+  // shift, or a shift of the same employee on the receiving job (a report filtered to
+  // the receiving job must still warn).
+  const visibleUserJobs = new Set(workEntries.map((entry) => `${entry.userId}|${entry.jobCodeId ?? ''}`));
+  const reassignmentsNeedingReview = otReassignments.filter((reassignment) => (
+    hoursResult.reassignments.get(reassignment.id)?.needsReview
+    && (visibleWorkEntryIds.has(reassignment.sourceEntryId) || visibleUserJobs.has(`${reassignment.userId}|${reassignment.targetJobCodeId}`))
+  )).length;
 
   return {
     title: 'Timecard Detail',
     subtitle: `${periodLabel ?? `${periodStart} to ${periodEnd}`} | ${periodEnd >= PEI_OVERTIME_EFFECTIVE_DATE ? 'OT after 44 work hours/week, or 88 per pay period on 9x9 averaging' : `OT after ${payPeriodSettings.weeklyOvertimeThresholdHours} work hours/week`}`,
-    columns: DETAIL_COLUMNS,
+    // The OT Moved column only appears when a reassignment affects this report, so
+    // ordinary exports keep their usual layout.
+    columns: rows.some((row) => Number(row.otMoved) !== 0) ? withOtMovedColumn(DETAIL_COLUMNS, 'otHours') : DETAIL_COLUMNS,
     rows,
     summary: [
       { label: 'Paid hours', value: `${roundHours(totalPaidHours).toFixed(2)}h` },
@@ -148,6 +177,7 @@ export function buildDetailedTimecardReport({
       ...(openEntries > 0 ? [{ severity: 'blocker' as const, message: `${openEntries} open work ${openEntries === 1 ? 'entry' : 'entries'}` }] : []),
       ...(openBreaks > 0 ? [{ severity: 'blocker' as const, message: `${openBreaks} open break ${openBreaks === 1 ? 'entry' : 'entries'}` }] : []),
       ...(missingJobCodes > 0 ? [{ severity: 'review' as const, message: `${missingJobCodes} work ${missingJobCodes === 1 ? 'entry is' : 'entries are'} missing a job code` }] : []),
+      ...(reassignmentsNeedingReview > 0 ? [{ severity: 'review' as const, message: `${reassignmentsNeedingReview} overtime ${reassignmentsNeedingReview === 1 ? 'reassignment' : 'reassignments'} could not be fully applied after later edits. Review on Timesheets.` }] : []),
       ...(warningResult.unattributedBreakHours > 0 ? [{ severity: 'review' as const, message: `${roundHours(warningResult.unattributedBreakHours).toFixed(2)}h of unpaid break time could not be matched to a work entry` }] : []),
     ],
   };
@@ -160,6 +190,7 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
   interface HoursAggregate {
     regularHours: number;
     otHours: number;
+    otMoved: number;
     totalHours: number;
     estPay: number;
   }
@@ -182,6 +213,7 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
       jobs: new Map<string, JobGroup>(),
       regularHours: 0,
       otHours: 0,
+      otMoved: 0,
       totalHours: 0,
       estPay: 0,
     };
@@ -196,12 +228,14 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
       employees: new Map<string, Record<string, ReportCellValue>>(),
       regularHours: 0,
       otHours: 0,
+      otMoved: 0,
       totalHours: 0,
       estPay: 0,
     };
 
     const regularHours = Number(row.regularHours ?? 0);
     const otHours = Number(row.otHours ?? 0);
+    const otMoved = Number(row.otMoved ?? 0);
     const rate = profileByName.get(String(row.employee))?.hourlyRate ?? 0;
     const estPay = calculatePayrollGrossPay({ regularHours, overtimeHours: otHours, hourlyRate: rate });
     const employeeKey = String(row.employee);
@@ -210,28 +244,32 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
       description: row.employee,
       regularHours: 0,
       otHours: 0,
+      otMoved: 0,
       estPay: 0,
       totalHours: 0,
     };
 
     employee.regularHours = roundHours(Number(employee.regularHours ?? 0) + regularHours);
     employee.otHours = roundHours(Number(employee.otHours ?? 0) + otHours);
+    employee.otMoved = roundHours(Number(employee.otMoved ?? 0) + otMoved);
     employee.totalHours = roundHours(Number(employee.totalHours ?? 0) + regularHours + otHours);
     employee.estPay = roundMoney(Number(employee.estPay ?? 0) + estPay);
     job.employees.set(employeeKey, employee);
     job.regularHours = roundHours(job.regularHours + regularHours);
     job.otHours = roundHours(job.otHours + otHours);
+    job.otMoved = roundHours(job.otMoved + otMoved);
     job.totalHours = roundHours(job.totalHours + regularHours + otHours);
     job.estPay = roundMoney(job.estPay + estPay);
     property.jobs.set(jobKey, job);
     property.regularHours = roundHours(property.regularHours + regularHours);
     property.otHours = roundHours(property.otHours + otHours);
+    property.otMoved = roundHours(property.otMoved + otMoved);
     property.totalHours = roundHours(property.totalHours + regularHours + otHours);
     property.estPay = roundMoney(property.estPay + estPay);
     properties.set(propertyLabel, property);
   });
 
-  const emptyCells = { regularHours: null, otHours: null, estPay: null, totalHours: null };
+  const emptyCells = { regularHours: null, otHours: null, otMoved: null, estPay: null, totalHours: null };
   const sortedProperties = [...properties.values()].sort((a, b) => a.label.localeCompare(b.label));
   const jobCount = sortedProperties.reduce((total, property) => total + property.jobs.size, 0);
   const rows = sortedProperties.flatMap((property) => {
@@ -246,6 +284,7 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
             description: `Total ${job.label}`,
             regularHours: roundHours(job.regularHours),
             otHours: roundHours(job.otHours),
+            otMoved: roundHours(job.otMoved),
             estPay: roundMoney(job.estPay),
             totalHours: roundHours(job.totalHours),
           }]
@@ -259,6 +298,7 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
         description: `Total ${property.label}`,
         regularHours: roundHours(property.regularHours),
         otHours: roundHours(property.otHours),
+        otMoved: roundHours(property.otMoved),
         estPay: roundMoney(property.estPay),
         totalHours: roundHours(property.totalHours),
       },
@@ -275,6 +315,9 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
     description: `Total (${params.periodStart} - ${params.periodEnd})`,
     regularHours: roundHours(totalRegularHours),
     otHours: roundHours(totalOtHours),
+    // Nets to zero for a whole employee; a report filtered by job or site shows the
+    // net overtime moved into (positive) or out of (negative) the jobs shown.
+    otMoved: roundHours(sortedProperties.reduce((total, property) => total + property.otMoved, 0)),
     estPay: roundMoney(totalPay),
     totalHours: roundHours(totalHours),
   });
@@ -282,13 +325,9 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
   return {
     title: 'Hours by Location',
     subtitle: params.periodLabel ?? `${params.periodStart} to ${params.periodEnd}`,
-    columns: [
-      { key: 'description', label: 'Property / Job / Employee', width: 44 },
-      { key: 'regularHours', label: 'Reg', width: 11, format: 'hours', align: 'right' },
-      { key: 'otHours', label: 'OT', width: 11, format: 'hours', align: 'right' },
-      { key: 'estPay', label: 'Est Pay', width: 13, format: 'currency', align: 'right' },
-      { key: 'totalHours', label: 'Total', width: 11, format: 'hours', align: 'right' },
-    ],
+    columns: sortedProperties.some((property) => [...property.jobs.values()].some((job) => job.otMoved !== 0))
+      ? withOtMovedColumn(HOURS_BY_LOCATION_COLUMNS, 'otHours')
+      : HOURS_BY_LOCATION_COLUMNS,
     rows,
     summary: [
       { label: 'Properties / jobs', value: `${sortedProperties.length} / ${jobCount}` },
