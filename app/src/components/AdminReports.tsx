@@ -16,6 +16,7 @@ import {
   formatAtlanticDate,
   formatAtlanticDateTime,
   getAtlanticDateKey,
+  getEntryDurationHours,
 } from '../utils/time';
 
 interface AdminReportsProps {
@@ -52,6 +53,17 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
   const jobById = useMemo(() => new Map(jobCodes.map((job) => [job.id, job])), [jobCodes]);
   const siteById = useMemo(() => jobSiteById(jobSites), [jobSites]);
   const reportPeople = useMemo(() => [...profiles].sort((a, b) => name(a).localeCompare(name(b))), [profiles]);
+  // Employee picker lists the people with the most logged work hours first; ties fall back to name.
+  const employeeFilterOptions = useMemo(() => {
+    const hoursByUser = new Map<string, number>();
+    entries.forEach((entry) => {
+      if (entry.eventType !== 'work') return;
+      hoursByUser.set(entry.userId, (hoursByUser.get(entry.userId) ?? 0) + getEntryDurationHours(entry));
+    });
+    return [...reportPeople]
+      .sort((a, b) => (hoursByUser.get(b.id) ?? 0) - (hoursByUser.get(a.id) ?? 0))
+      .map((profile) => ({ id: profile.id, label: name(profile) }));
+  }, [entries, reportPeople]);
   const availableJobCodes = useMemo(
     () => propertyIds.length === 0
       ? jobCodes
@@ -336,7 +348,7 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
               { value: 'overtime', label: 'Overtime' },
             ]}
           />
-          <ChecklistFilter filterId="employees" label="Employees" allLabel="All employees" selectedIds={employeeIds} options={reportPeople.map((profile) => ({ id: profile.id, label: name(profile) }))} openFilter={openFilter} onOpenFilterChange={setOpenFilter} onChange={setEmployeeIds} />
+          <ChecklistFilter filterId="employees" label="Employees" allLabel="All employees" selectedIds={employeeIds} options={employeeFilterOptions} openFilter={openFilter} onOpenFilterChange={setOpenFilter} onChange={setEmployeeIds} />
           <ChecklistFilter filterId="properties" label="Properties" allLabel="All properties" selectedIds={propertyIds} options={jobSites.map((site) => ({ id: site.id, label: site.name }))} openFilter={openFilter} onOpenFilterChange={setOpenFilter} onChange={setPropertyIds} />
           <ChecklistFilter filterId="jobs" label="Jobs" allLabel="All jobs" selectedIds={jobCodeIds} options={availableJobCodes.map((job) => ({ id: job.id, label: jobDisplayNameById(job.id, jobById, siteById) }))} openFilter={openFilter} onOpenFilterChange={setOpenFilter} onChange={setJobCodeIds} />
           <LabeledSelect
