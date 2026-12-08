@@ -142,6 +142,11 @@ language plpgsql
 set search_path = public
 as $$
 begin
+  -- A shift whose overtime was reassigned keeps its employee and type until the
+  -- reassignment is undone, so the decision can never silently detach.
+  if old.has_ot_reassignment and (new.user_id is distinct from old.user_id or new.event_type is distinct from old.event_type) then
+    raise exception 'This shift has overtime reassigned from it. Undo the reassignment before changing its employee or type.';
+  end if;
   if new.has_ot_reassignment is distinct from old.has_ot_reassignment
     and coalesce(current_setting('time_clock.sync_ot_reassignment_flag', true), '') <> 'on' then
     raise exception 'The overtime reassignment marker is maintained automatically.';

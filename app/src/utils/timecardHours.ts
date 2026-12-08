@@ -282,7 +282,15 @@ function applyOvertimeReassignments(
   ordered.forEach((reassignment) => {
     const sourceEntry = workEntryById.get(reassignment.sourceEntryId);
     const source = byEntryId.get(reassignment.sourceEntryId);
-    if (!sourceEntry || !source) return;
+    if (!sourceEntry || !source || sourceEntry.userId !== reassignment.userId) {
+      // The shift is gone from this view's data, or was moved to another employee:
+      // apply nothing and flag it (only flag when the shift moved, since a filtered
+      // view simply may not include the source).
+      if (sourceEntry && sourceEntry.userId !== reassignment.userId) {
+        results.set(reassignment.id, { requestedHours: reassignment.hours, appliedHours: 0, needsReview: true });
+      }
+      return;
+    }
 
     // A shift later moved onto the target job has nothing to reassign.
     const bucketKey = sourceEntry.jobCodeId === reassignment.targetJobCodeId ? undefined : bucketKeyByEntryId.get(sourceEntry.id);

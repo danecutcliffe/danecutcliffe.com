@@ -1145,7 +1145,7 @@ function ReassignOtModal({ entry, availableOtHours, targetJobs, jobLabel, isBusy
         <div className="border-b border-app-border-subtle p-4">
           <h3 className="text-lg font-bold">Reassign OT</h3>
           <p className="mt-1 text-sm font-semibold text-muted">{jobLabel(entry.jobCodeId ?? '')}, {formatAtlanticDateTime(entry.clockIn)} - {entry.clockOut ? formatAtlanticDateTime(entry.clockOut) : ''}</p>
-          <p className="mt-2 text-sm text-muted">This shift carries {availableOtHours.toFixed(2)}h of overtime. Reassigning charges that overtime to another job instead. The employee's hours and pay do not change.</p>
+          <p className="mt-2 text-sm text-muted">This shift carries {(Math.floor(availableOtHours * 100 + 1e-6) / 100).toFixed(2)}h of overtime. Reassigning charges that overtime to another job instead. The employee's hours and pay do not change.</p>
         </div>
         <div className="space-y-4 p-4">
           {targetJobs.length === 0 ? (

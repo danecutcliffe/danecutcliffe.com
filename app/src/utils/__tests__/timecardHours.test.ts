@@ -509,3 +509,14 @@ describe('overtime reassignment keeps rounded payroll totals exact', () => {
     }
   });
 });
+
+describe('overtime reassignment after the source shift changes employee', () => {
+  it('applies nothing and flags it for review', () => {
+    resetEntrySequence();
+    const shift = { ...workEntry({ id: 'moved', clockIn: '2026-06-05T11:00:00.000Z', hours: 12 }), userId: 'someone-else' };
+    const reassignment = { id: 'r', userId: employeeProfile.id, sourceEntryId: 'moved', targetJobCodeId: 'job-other', hours: 2, reason: 'Made before the employee edit', createdAt: '2026-06-06T12:00:00.000Z' };
+    const result = computeEntryHours([shift], new Map([[employeeProfile.id, employeeProfile], ['someone-else', { ...employeeProfile, id: 'someone-else' }]]), overtimeSettings(8), new Date('2026-06-10T12:00:00.000Z'), [reassignment]);
+    expect(result.reassignments.get('r')).toMatchObject({ appliedHours: 0, needsReview: true });
+    expect(result.byEntryId.get('moved')?.otReassignedOutHours).toBe(0);
+  });
+});
