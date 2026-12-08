@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { AuditLog, JobCode, JobSite, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, TimeEntry } from '../domain/types';
+import type { AuditLog, JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, TimeEntry } from '../domain/types';
 import { getPayPeriodForDate } from '../hooks/usePayPeriodSettings';
 import { buildDetailedCsv, downloadCsv } from '../utils/csv';
 import { jobDisplayNameById, jobSiteById } from '../utils/jobs';
@@ -25,6 +25,7 @@ interface AdminReportsProps {
   jobCodes: JobCode[];
   entries: TimeEntry[];
   auditLogs: AuditLog[];
+  otReassignments: OvertimeReassignment[];
   payPeriodSettings: PayPeriodSettings;
   grossUpMultipliers: PayrollGrossUpMultiplier[];
 }
@@ -34,7 +35,7 @@ type FilterKey = 'employees' | 'properties' | 'jobs';
 type ExportFormat = 'xlsx' | 'detailedCsv';
 type ExportBlock = { title: string; body: string; items?: string[] };
 
-export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs, payPeriodSettings, grossUpMultipliers }: AdminReportsProps) {
+export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs, otReassignments, payPeriodSettings, grossUpMultipliers }: AdminReportsProps) {
   const currentPeriod = useMemo(() => getPayPeriodForDate(payPeriodSettings), [payPeriodSettings]);
   const [rangeMode, setRangeMode] = useState<ReportRangeMode>('single');
   const [reportPeriodStart, setReportPeriodStart] = useState(currentPeriod.start);
@@ -119,8 +120,9 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
       jobCodes,
       grossUpSchedule: grossUpMultipliers,
       payPeriodSettings,
+      otReassignments,
     }),
-    [entries, grossUpMultipliers, jobCodes, jobSites, payPeriodSettings, profiles],
+    [entries, grossUpMultipliers, jobCodes, jobSites, otReassignments, payPeriodSettings, profiles],
   );
   const detailedFilename = `time-detail-${reportPeriodStartKey}_to_${reportPeriodEnd}.csv`;
   const detailedTimecardModel = useMemo(() => buildDetailedTimecardReport({
@@ -131,10 +133,11 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
     jobSites,
     jobCodes,
     payPeriodSettings,
+    otReassignments,
     periodStart: reportPeriodStartKey,
     periodEnd: reportPeriodEnd,
     periodLabel: reportRange.reportLabel,
-  }), [filteredEntries, jobCodes, jobSites, payPeriodSettings, reportContextEntries, reportPeriodEnd, reportPeriodStartKey, reportRange.reportLabel, reportWarningEntries, profiles]);
+  }), [filteredEntries, jobCodes, jobSites, otReassignments, payPeriodSettings, reportContextEntries, reportPeriodEnd, reportPeriodStartKey, reportRange.reportLabel, reportWarningEntries, profiles]);
   const detailedCsv = useMemo(() => buildDetailedCsv(detailedTimecardModel), [detailedTimecardModel]);
   const hoursByLocationModel = useMemo(() => buildHoursByLocationReport({
     entries: filteredEntries,
@@ -144,10 +147,11 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
     jobSites,
     jobCodes,
     payPeriodSettings,
+    otReassignments,
     periodStart: reportPeriodStartKey,
     periodEnd: reportPeriodEnd,
     periodLabel: reportRange.reportLabel,
-  }), [filteredEntries, jobCodes, jobSites, payPeriodSettings, reportContextEntries, reportPeriodEnd, reportPeriodStartKey, reportRange.reportLabel, reportWarningEntries, profiles]);
+  }), [filteredEntries, jobCodes, jobSites, otReassignments, payPeriodSettings, reportContextEntries, reportPeriodEnd, reportPeriodStartKey, reportRange.reportLabel, reportWarningEntries, profiles]);
   const payrollSummaryModel = useMemo(() => buildPayrollSummaryReport({
     entries: filteredEntries,
     contextEntries: reportContextEntries,
@@ -156,10 +160,11 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
     jobSites,
     jobCodes,
     payPeriodSettings,
+    otReassignments,
     periodStart: reportPeriodStartKey,
     periodEnd: reportPeriodEnd,
     periodLabel: reportRange.reportLabel,
-  }), [filteredEntries, jobCodes, jobSites, payPeriodSettings, reportContextEntries, reportPeriodEnd, reportPeriodStartKey, reportRange.reportLabel, reportWarningEntries, profiles]);
+  }), [filteredEntries, jobCodes, jobSites, otReassignments, payPeriodSettings, reportContextEntries, reportPeriodEnd, reportPeriodStartKey, reportRange.reportLabel, reportWarningEntries, profiles]);
   const selectedReportModel = reportType === 'detailed'
     ? detailedTimecardModel
     : reportType === 'hoursByLocation'
@@ -396,7 +401,10 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
 
       <div id="report-detail" className="scroll-mt-20 min-w-0">
         <div className="min-w-0 rounded-md border border-app-border bg-card p-4 shadow-soft">
-          {selectedReportModel && <ReportPreview model={selectedReportModel} />}
+          {detailedTimecardModel.exceptions.filter((exception) => exception.message.includes('overtime reassignment')).map((exception) => (
+            <p key={exception.message} className="mb-3 rounded-md border border-warn-border bg-warn-bg p-3 text-sm font-semibold text-warning" role="status">{exception.message}</p>
+          ))}
+                    {selectedReportModel && <ReportPreview model={selectedReportModel} />}
           {reportType === 'jobs' && <JobReport model={detailedTimecardModel} />}
           {reportType === 'overtime' && <OvertimeReport model={detailedTimecardModel} profiles={reportPeople} />}
         </div>
@@ -495,6 +503,9 @@ function LabourCostPropertyCard({
                       </span>
                     </div>
                     <p className="mt-1 text-sm text-muted">{job.payableHours.toFixed(2)} payable hours</p>
+                    {Math.abs(job.otMovedHours) >= 0.01 && (
+                      <p className="mt-1 text-xs font-semibold text-warning">{job.otMovedHours > 0 ? `Includes ${job.otMovedHours.toFixed(2)}h OT reassigned from other jobs` : `${Math.abs(job.otMovedHours).toFixed(2)}h OT reassigned to other jobs`}</p>
+                    )}
                   </div>
                   <div className="text-right">
                     <p className="font-bold">{money(job.loadedCost)}</p>

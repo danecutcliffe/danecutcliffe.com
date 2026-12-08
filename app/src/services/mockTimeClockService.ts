@@ -1,4 +1,4 @@
-import type { AppRole, AuditLog, GpsPoint, JobCode, JobSite, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, ScopeBuilderData, ScopeBuilderItem, ScopeBuilderProject, ScopeBuilderSection, TimeEntry, TimesheetApproval } from '../domain/types';
+import type { AppRole, AuditLog, GpsPoint, JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, ScopeBuilderData, ScopeBuilderItem, ScopeBuilderProject, ScopeBuilderSection, TimeEntry, TimesheetApproval } from '../domain/types';
 import { defaultPayPeriodSettings, getPayPeriodForDate, normalizePayPeriodSettings } from '../hooks/usePayPeriodSettings';
 import { getAtlanticDateKey } from '../utils/time';
 import type { AdminTimeClockService, PasskeyInfo } from './TimeClockService';
@@ -148,6 +148,7 @@ let auditLogs: AuditLog[] = [
 ];
 
 let timesheetApprovals: TimesheetApproval[] = [];
+let overtimeReassignments: OvertimeReassignment[] = [];
 let payPeriodSettings: PayPeriodSettings = defaultPayPeriodSettings();
 let payrollGrossUpMultipliers: PayrollGrossUpMultiplier[] = [
   {
@@ -893,6 +894,9 @@ export const mockTimeClockService: AdminTimeClockService = {
     const entry = timeEntries[idx];
     assertTimeEntryUnlocked(entry.userId, entry.clockIn, entry.clockOut, 'deleting');
     assertWorkChangePreservesBreaks(entry);
+    if (overtimeReassignments.some((reassignment) => reassignment.sourceEntryId === entry.id)) {
+      throw new Error('This shift has overtime reassigned from it. Undo the reassignment first.');
+    }
     logAudit({ userId: currentProfileId, action: 'time_entry_deleted', targetTable: 'time_entries', targetId: entry.id, oldValues: { ...cloneEntry(entry) }, newValues: null });
     timeEntries.splice(idx, 1);
   },
@@ -1009,6 +1013,49 @@ export const mockTimeClockService: AdminTimeClockService = {
     Object.assign(job, { ...patch, code: nextCode });
     logAudit({ userId: currentProfileId, action: 'job_code_updated', targetTable: 'job_codes', targetId: job.id, oldValues, newValues: { ...job } });
     return { ...job };
+  },
+
+  // Mirrors the overtime_reassignments database guards.
+  async listOvertimeReassignments() {
+    await delay();
+    return overtimeReassignments.map((reassignment) => ({ ...reassignment }));
+  },
+
+  async createOvertimeReassignment({ userId, sourceEntryId, targetJobCodeId, hours, reason }) {
+    await delay();
+    const source = findEntry(sourceEntryId);
+    if (source.eventType !== 'work') throw new Error('Overtime can only be reassigned from a work shift.');
+    if (!source.clockOut) throw new Error('Close this shift before reassigning its overtime.');
+    if (source.userId !== userId) throw new Error('The reassignment must belong to the shift\'s employee.');
+    if (source.jobCodeId === targetJobCodeId) throw new Error('Choose a different job than the one this shift is on.');
+    if (!(hours > 0 && hours <= 168)) throw new Error('Enter overtime hours greater than zero.');
+    if (!reason.trim()) throw new Error('Enter a reason for the reassignment.');
+    if (isApprovedTimeEntry(source)) throw new Error('This pay period has been approved. Unlock it before reassigning overtime.');
+    const reassignment: OvertimeReassignment = {
+      id: makeId('ot-reassignment'),
+      userId,
+      sourceEntryId,
+      targetJobCodeId,
+      hours: Math.round(hours * 100) / 100,
+      reason: reason.trim(),
+      createdBy: currentProfileId,
+      createdAt: new Date().toISOString(),
+    };
+    overtimeReassignments = [...overtimeReassignments, reassignment];
+    source.hasOtReassignment = true;
+    logAudit({ userId: currentProfileId, action: 'insert', targetTable: 'overtime_reassignments', targetId: reassignment.id, oldValues: null, newValues: { ...reassignment } });
+    return { ...reassignment };
+  },
+
+  async deleteOvertimeReassignment({ reassignmentId }) {
+    await delay();
+    const reassignment = overtimeReassignments.find((candidate) => candidate.id === reassignmentId);
+    if (!reassignment) throw new Error('Overtime reassignment not found.');
+    const source = timeEntries.find((entry) => entry.id === reassignment.sourceEntryId);
+    if (source && isApprovedTimeEntry(source)) throw new Error('This pay period has been approved. Unlock it before undoing an overtime reassignment.');
+    overtimeReassignments = overtimeReassignments.filter((candidate) => candidate.id !== reassignmentId);
+    if (source) source.hasOtReassignment = overtimeReassignments.some((candidate) => candidate.sourceEntryId === source.id);
+    logAudit({ userId: currentProfileId, action: 'delete', targetTable: 'overtime_reassignments', targetId: reassignment.id, oldValues: { ...reassignment }, newValues: null });
   },
 
   async approveTimesheet({ userId, weekStart, weekEnd, approvedBy }) {

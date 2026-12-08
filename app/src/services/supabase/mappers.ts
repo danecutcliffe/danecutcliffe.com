@@ -1,4 +1,4 @@
-import type { AuditLog, JobCode, JobSite, Profile, ScopeBuilderData, ScopeBuilderItem, ScopeBuilderProject, ScopeBuilderSection, TimeEntry, TimesheetApproval } from '../../domain/types';
+import type { AuditLog, JobCode, JobSite, OvertimeReassignment, Profile, ScopeBuilderData, ScopeBuilderItem, ScopeBuilderProject, ScopeBuilderSection, TimeEntry, TimesheetApproval } from '../../domain/types';
 
 export interface ProfileRow {
   id: string;
@@ -58,6 +58,18 @@ export interface TimeEntryRow {
   created_by: string | null;
   edited_by: string | null;
   edited_at: string | null;
+  has_ot_reassignment?: boolean;
+  created_at: string;
+}
+
+export interface OvertimeReassignmentRow {
+  id: string;
+  user_id: string;
+  source_entry_id: string;
+  target_job_code_id: string;
+  hours: number | string;
+  reason: string;
+  created_by: string | null;
   created_at: string;
 }
 
@@ -176,6 +188,18 @@ export const mapTimeEntry = (row: TimeEntryRow): TimeEntry => ({
   createdBy: row.created_by,
   editedBy: row.edited_by,
   editedAt: row.edited_at,
+  hasOtReassignment: row.has_ot_reassignment ?? false,
+  createdAt: row.created_at,
+});
+
+export const mapOvertimeReassignment = (row: OvertimeReassignmentRow): OvertimeReassignment => ({
+  id: row.id,
+  userId: row.user_id,
+  sourceEntryId: row.source_entry_id,
+  targetJobCodeId: row.target_job_code_id,
+  hours: Number(row.hours),
+  reason: row.reason,
+  createdBy: row.created_by,
   createdAt: row.created_at,
 });
 

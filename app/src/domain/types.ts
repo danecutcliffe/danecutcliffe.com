@@ -63,6 +63,21 @@ export interface TimeEntry {
   createdBy?: string | null;
   editedBy?: string | null;
   editedAt?: string | null;
+  // Set by the database while overtime is reassigned away from this shift.
+  hasOtReassignment?: boolean;
+  createdAt: string;
+}
+
+// An admin decision to charge some of a shift's overtime premium to another job.
+// It never changes the employee's hours or pay, only which job carries the overtime.
+export interface OvertimeReassignment {
+  id: string;
+  userId: string;
+  sourceEntryId: string;
+  targetJobCodeId: string;
+  hours: number;
+  reason: string;
+  createdBy?: string | null;
   createdAt: string;
 }
 

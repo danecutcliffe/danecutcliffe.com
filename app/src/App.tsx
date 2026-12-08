@@ -11,7 +11,7 @@ import { PasskeySetupPrompt } from './components/PasskeySetupPrompt';
 import { SettingsScreen } from './components/SettingsScreen';
 import { TimesheetScreen } from './components/TimesheetScreen';
 import { appConfig } from './config/env';
-import type { AppRole, AuditLog, JobCode, JobSite, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, TimeEntry, TimesheetApproval } from './domain/types';
+import type { AppRole, AuditLog, JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, PayrollGrossUpMultiplier, Profile, TimeEntry, TimesheetApproval } from './domain/types';
 import { defaultPayPeriodSettings } from './hooks/usePayPeriodSettings';
 import { timeClockService } from './services/timeClockServiceFactory';
 import { applyThemePreference, getStoredThemePreference, storeThemePreference, type ThemePreference } from './utils/theme';
@@ -55,6 +55,7 @@ export default function App() {
   const [payPeriodSettings, setPayPeriodSettings] = useState<PayPeriodSettings>(() => defaultPayPeriodSettings());
   const [grossUpMultipliers, setGrossUpMultipliers] = useState<PayrollGrossUpMultiplier[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [otReassignments, setOtReassignments] = useState<OvertimeReassignment[]>([]);
   const [openWorkEntry, setOpenWorkEntry] = useState<TimeEntry | null>(null);
   const [openBreakEntry, setOpenBreakEntry] = useState<TimeEntry | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -87,22 +88,25 @@ export default function App() {
           setTimesheetApprovals([]);
           setAuditLogs([]);
           setGrossUpMultipliers([]);
+          setOtReassignments([]);
           setOpenWorkEntry(null);
           setOpenBreakEntry(null);
           return;
         }
-        const [timeEntries, approvals, openWork, openBreak, logs, grossUps] = await Promise.all([
+        const [timeEntries, approvals, openWork, openBreak, logs, grossUps, reassignments] = await Promise.all([
           service.listTimeEntries(isAdmin ? {} : { userId: currentProfile.id }),
           service.listTimesheetApprovals(isAdmin ? {} : { userId: currentProfile.id }),
           service.getOpenWorkEntry(currentProfile.id),
           service.getOpenBreakEntry(currentProfile.id),
           isAdmin ? service.listAuditLogs() : Promise.resolve([]),
           isAdmin ? service.listPayrollGrossUpMultipliers() : Promise.resolve([]),
+          isAdmin ? service.listOvertimeReassignments() : Promise.resolve([]),
         ]);
         setEntries(timeEntries);
         setTimesheetApprovals(approvals);
         setAuditLogs(logs);
         setGrossUpMultipliers(grossUps);
+        setOtReassignments(reassignments);
         setOpenWorkEntry(openWork);
         setOpenBreakEntry(openBreak);
         const navigationRole = appConfig.isStaging && isAdmin && stagingViewRole === 'employee' ? 'employee' : currentProfile.role;
@@ -117,6 +121,7 @@ export default function App() {
         setTimesheetApprovals([]);
         setAuditLogs([]);
         setGrossUpMultipliers([]);
+        setOtReassignments([]);
         setJobSites([]);
         setOpenWorkEntry(null);
         setOpenBreakEntry(null);
@@ -285,9 +290,9 @@ export default function App() {
         {displayedProfile && displayedProfile.isActive && !isAdmin && activeTab === 'settings' && <SettingsScreen profile={displayedProfile} service={service} themePreference={themePreference} onThemePreferenceChange={changeThemePreference} onRoleChange={canSwitchRole ? changeRole : undefined} onSignOut={service.signOut ? signOut : undefined} />}
 
         {profile && profile.isActive && isAdmin && activeTab === 'dashboard' && <AdminDashboard profiles={profiles} jobSites={jobSites} jobCodes={jobCodes} entries={entries} payPeriodSettings={payPeriodSettings} onOpenTimesheets={openAdminTimesheets} />}
-        {profile && profile.isActive && isAdmin && activeTab === 'timesheets' && <AdminTimesheets adminProfile={profile} profiles={profiles} jobSites={jobSites} jobCodes={jobCodes} entries={entries} approvals={timesheetApprovals} payPeriodSettings={payPeriodSettings} service={service} initialEmployeeId={adminTimesheetEmployeeId} onDataChange={refresh} />}
+        {profile && profile.isActive && isAdmin && activeTab === 'timesheets' && <AdminTimesheets adminProfile={profile} profiles={profiles} jobSites={jobSites} jobCodes={jobCodes} entries={entries} approvals={timesheetApprovals} otReassignments={otReassignments} payPeriodSettings={payPeriodSettings} service={service} initialEmployeeId={adminTimesheetEmployeeId} onDataChange={refresh} />}
         {profile && profile.isActive && isAdmin && activeTab === 'employees' && <AdminEmployees profiles={profiles} jobSites={jobSites} jobCodes={jobCodes} entries={entries} payPeriodSettings={payPeriodSettings} grossUpMultipliers={grossUpMultipliers} currentProfileId={profile.id} service={service} themePreference={themePreference} onThemePreferenceChange={changeThemePreference} onPayPeriodSettingsChange={updatePayPeriodSettings} onGrossUpMultiplierSave={saveGrossUpMultiplier} onGrossUpMultiplierDelete={removeGrossUpMultiplier} onDataChange={refresh} />}
-        {profile && profile.isActive && isAdmin && activeTab === 'reports' && <AdminReports profiles={profiles} jobSites={jobSites} jobCodes={jobCodes} entries={entries} auditLogs={auditLogs} payPeriodSettings={payPeriodSettings} grossUpMultipliers={grossUpMultipliers} />}
+        {profile && profile.isActive && isAdmin && activeTab === 'reports' && <AdminReports profiles={profiles} jobSites={jobSites} jobCodes={jobCodes} entries={entries} auditLogs={auditLogs} otReassignments={otReassignments} payPeriodSettings={payPeriodSettings} grossUpMultipliers={grossUpMultipliers} />}
         {profile && profile.isActive && isAdmin && activeTab === 'scope-builder' && <AdminScopeBuilder service={service} jobSites={jobSites} jobCodes={jobCodes} />}
 
         {displayedProfile && displayedProfile.isActive && hasScopeAccess(displayedProfile) && activeTab === 'scope' && <div id="scope-content-root" />}

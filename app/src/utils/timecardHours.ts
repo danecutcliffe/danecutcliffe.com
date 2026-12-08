@@ -1,4 +1,4 @@
-import type { PayPeriodSettings, Profile, TimeEntry } from '../domain/types';
+import type { OvertimeReassignment, PayPeriodSettings, Profile, TimeEntry } from '../domain/types';
 import { OVERTIME_THRESHOLD_HOURS, addDaysToDateKey, dayDiff, getAtlanticDateKey, getAtlanticWeekStart, getEntryDurationHours } from './time';
 import { calculatePayrollGrossPay, roundHours } from './payrollRounding';
 
@@ -33,6 +33,16 @@ export type OvertimeSettings = Pick<PayPeriodSettings, 'anchorStart' | 'lengthDa
 // break is always paid at the regular rate and never itself becomes overtime.
 // Contractors never earn overtime.
 //
+// Overtime reassignment: after the chronological pass, each admin reassignment
+// moves up to its hours of overtime from the source shift to the latest shifts on
+// the target job in the same overtime pool (week, or pay period for 9x9). The
+// receiving shifts' regular hours become overtime by the same amount, so every
+// shift keeps its true paid hours and the employee's regular/overtime totals do
+// not change. Only which job carries the premium moves. A reassignment that can
+// no longer be fully applied (the source shift has less overtime than recorded,
+// or the target job has too few regular hours in the pool) applies what it can
+// and reports the shortfall so the admin can review it.
+//
 // Thresholds by work date:
 // - before PEI_OVERTIME_EFFECTIVE_DATE: legacy weekly threshold from pay period settings.
 // - from PEI_OVERTIME_EFFECTIVE_DATE: 44 hours per week, or, for employees on a
@@ -51,7 +61,15 @@ export interface EntryHours {
   paidHours: number; // worked, payable hours = durationHours - unpaidBreakHours (= regular + overtime)
   regularHours: number;
   otHours: number;
+  otReassignedOutHours: number; // overtime moved off this shift to another job
+  otReassignedInHours: number; // overtime received from another shift's reassignment
   isOpen: boolean;
+}
+
+export interface OvertimeReassignmentResult {
+  requestedHours: number;
+  appliedHours: number;
+  needsReview: boolean;
 }
 
 export interface EntryHoursResult {
@@ -60,6 +78,8 @@ export interface EntryHoursResult {
   // an impossible-but-representable data state (a break with no surrounding shift);
   // callers should surface it rather than let totals silently absorb it.
   unattributedBreakHours: number;
+  // Keyed by reassignment id, for reassignments whose source shift is in `entries`.
+  reassignments: Map<string, OvertimeReassignmentResult>;
 }
 
 export interface TimeSummary {
@@ -186,6 +206,7 @@ export function computeEntryHours(
   profileById: Map<string, Profile>,
   overtimeSettings: OvertimeSettings,
   now: Date,
+  otReassignments: OvertimeReassignment[] = [],
 ): EntryHoursResult {
   const { allocations, unattributedBreakHours } = allocateBreaks(entries, profileById, now);
   const workEntries = entries
@@ -193,6 +214,7 @@ export function computeEntryHours(
     .sort((a, b) => a.clockIn.localeCompare(b.clockIn));
   const cumulativeWorkByBucket = new Map<string, number>();
   const byEntryId = new Map<string, EntryHours>();
+  const bucketKeyByEntryId = new Map<string, string>();
 
   workEntries.forEach((entry) => {
     const allocation = allocations.get(entry.id) ?? { durationHours: 0, paidHours: 0, unpaidHours: 0 };
@@ -204,6 +226,7 @@ export function computeEntryHours(
     let otHours = 0;
     if (profile?.workerType !== 'contractor') {
       const bucket = getOvertimeBucket(entry, profile, overtimeSettings);
+      bucketKeyByEntryId.set(entry.id, bucket.key);
       const currentCumulative = cumulativeWorkByBucket.get(bucket.key) ?? 0;
       otHours = Math.max(0, Math.min(workHours, currentCumulative + workHours - bucket.thresholdHours));
       cumulativeWorkByBucket.set(bucket.key, currentCumulative + workHours);
@@ -217,11 +240,66 @@ export function computeEntryHours(
       paidHours,
       regularHours,
       otHours,
+      otReassignedOutHours: 0,
+      otReassignedInHours: 0,
       isOpen: !entry.clockOut,
     });
   });
 
-  return { byEntryId, unattributedBreakHours };
+  const reassignments = applyOvertimeReassignments(workEntries, byEntryId, bucketKeyByEntryId, otReassignments);
+  return { byEntryId, unattributedBreakHours, reassignments };
+}
+
+const REASSIGNMENT_TOLERANCE_HOURS = 0.005;
+
+function applyOvertimeReassignments(
+  workEntries: TimeEntry[],
+  byEntryId: Map<string, EntryHours>,
+  bucketKeyByEntryId: Map<string, string>,
+  otReassignments: OvertimeReassignment[],
+) {
+  const results = new Map<string, OvertimeReassignmentResult>();
+  if (otReassignments.length === 0) return results;
+  const workEntryById = new Map(workEntries.map((entry) => [entry.id, entry]));
+  const ordered = [...otReassignments].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+
+  ordered.forEach((reassignment) => {
+    const sourceEntry = workEntryById.get(reassignment.sourceEntryId);
+    const source = byEntryId.get(reassignment.sourceEntryId);
+    if (!sourceEntry || !source) return;
+
+    const bucketKey = bucketKeyByEntryId.get(sourceEntry.id);
+    let remaining = bucketKey ? Math.min(reassignment.hours, source.otHours) : 0;
+    let applied = 0;
+    // Latest shifts on the target job take the overtime first, mirroring the chronological rule.
+    const targets = bucketKey
+      ? workEntries
+        .filter((entry) => entry.userId === sourceEntry.userId && entry.jobCodeId === reassignment.targetJobCodeId && bucketKeyByEntryId.get(entry.id) === bucketKey)
+        .reverse()
+      : [];
+    for (const target of targets) {
+      if (remaining <= 0) break;
+      const hours = byEntryId.get(target.id);
+      if (!hours) continue;
+      const take = Math.min(remaining, hours.regularHours);
+      if (take <= 0) continue;
+      hours.regularHours -= take;
+      hours.otHours += take;
+      hours.otReassignedInHours += take;
+      remaining -= take;
+      applied += take;
+    }
+    source.otHours -= applied;
+    source.regularHours += applied;
+    source.otReassignedOutHours += applied;
+    results.set(reassignment.id, {
+      requestedHours: reassignment.hours,
+      appliedHours: applied,
+      needsReview: reassignment.hours - applied > REASSIGNMENT_TOLERANCE_HOURS,
+    });
+  });
+
+  return results;
 }
 
 // `contextEntries` lets a caller summarise a slice (e.g. one week) while overtime

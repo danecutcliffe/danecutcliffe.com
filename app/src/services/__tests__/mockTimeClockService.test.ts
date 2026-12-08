@@ -3,6 +3,7 @@ import { getPayPeriodForDate } from '../../hooks/usePayPeriodSettings';
 import { mockTimeClockService } from '../mockTimeClockService';
 
 let sequence = 0;
+const OTHER_JOB = 'job-newland';
 
 function isoAt(dayOffset: number, hour: number) {
   return new Date(Date.UTC(2035, 0, 1 + dayOffset, hour, 0, 0)).toISOString();
@@ -202,5 +203,33 @@ describe('mockTimeClockService production parity', () => {
       editedBy: 'profile-admin-1',
       allowStrandedBreaks: true,
     })).resolves.toMatchObject({ clockOut: isoAt(dayOffset, 10) });
+  });
+
+  it('records overtime reassignments with the same guards as the database', async () => {
+    const employee = await createMockEmployee();
+    const dayOffset = sequence * 20;
+    const source = await mockTimeClockService.createManualEntry({ userId: employee.id, jobCodeId: 'job-orlebar', eventType: 'work', clockIn: isoAt(dayOffset, 9), clockOut: isoAt(dayOffset, 17), notes: 'Source shift', createdBy: 'profile-admin-1' });
+    const base = { userId: employee.id, sourceEntryId: source.id, hours: 2, reason: 'Job B caused the late day' };
+
+    await expect(mockTimeClockService.createOvertimeReassignment({ ...base, targetJobCodeId: 'job-orlebar' })).rejects.toThrow('different job');
+    await expect(mockTimeClockService.createOvertimeReassignment({ ...base, targetJobCodeId: OTHER_JOB, reason: '  ' })).rejects.toThrow('reason');
+
+    const reassignment = await mockTimeClockService.createOvertimeReassignment({ ...base, targetJobCodeId: OTHER_JOB });
+    expect((await mockTimeClockService.listTimeEntries({ userId: employee.id })).find((entry) => entry.id === source.id)?.hasOtReassignment).toBe(true);
+    await expect(mockTimeClockService.deleteTimeEntry({ entryId: source.id })).rejects.toThrow('Undo the reassignment first');
+
+    await approvePeriodFor(employee.id, isoAt(dayOffset, 9));
+    await expect(mockTimeClockService.deleteOvertimeReassignment({ reassignmentId: reassignment.id })).rejects.toThrow('approved');
+    await expect(mockTimeClockService.createOvertimeReassignment({ ...base, targetJobCodeId: OTHER_JOB })).rejects.toThrow('approved');
+  });
+
+  it('clears the shift marker when the last reassignment is undone', async () => {
+    const employee = await createMockEmployee();
+    const dayOffset = sequence * 20;
+    const source = await mockTimeClockService.createManualEntry({ userId: employee.id, jobCodeId: 'job-orlebar', eventType: 'work', clockIn: isoAt(dayOffset, 9), clockOut: isoAt(dayOffset, 17), notes: 'Source shift', createdBy: 'profile-admin-1' });
+    const reassignment = await mockTimeClockService.createOvertimeReassignment({ userId: employee.id, sourceEntryId: source.id, targetJobCodeId: OTHER_JOB, hours: 1, reason: 'Test' });
+    await mockTimeClockService.deleteOvertimeReassignment({ reassignmentId: reassignment.id });
+    expect((await mockTimeClockService.listTimeEntries({ userId: employee.id })).find((entry) => entry.id === source.id)?.hasOtReassignment).toBe(false);
+    expect((await mockTimeClockService.listOvertimeReassignments()).some((candidate) => candidate.id === reassignment.id)).toBe(false);
   });
 });
