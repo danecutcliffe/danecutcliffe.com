@@ -404,7 +404,7 @@ export function AdminReports({ profiles, jobSites, jobCodes, entries, auditLogs,
           {detailedTimecardModel.exceptions.filter((exception) => exception.message.includes('overtime reassignment')).map((exception) => (
             <p key={exception.message} className="mb-3 rounded-md border border-warn-border bg-warn-bg p-3 text-sm font-semibold text-warning" role="status">{exception.message}</p>
           ))}
-                    {selectedReportModel && <ReportPreview model={selectedReportModel} />}
+          {selectedReportModel && <ReportPreview model={selectedReportModel} />}
           {reportType === 'jobs' && <JobReport model={detailedTimecardModel} />}
           {reportType === 'overtime' && <OvertimeReport model={detailedTimecardModel} profiles={reportPeople} />}
         </div>

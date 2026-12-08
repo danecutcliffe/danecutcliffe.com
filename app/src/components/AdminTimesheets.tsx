@@ -4,7 +4,7 @@ import type { JobCode, JobSite, OvertimeReassignment, PayPeriodSettings, Profile
 import { getPayPeriodDays, getPayPeriodForDate } from '../hooks/usePayPeriodSettings';
 import type { AdminTimeClockService } from '../services/TimeClockService';
 import { getEntryGpsVerification, googleMapsCoordinatesUrl, gpsDistanceMeters, isSelectableJobCode, jobDisplayName, jobDisplayNameById, jobSiteById } from '../utils/jobs';
-import { computeEntryHours, computeTimeSummary, getOvertimeBucket, type EntryHours, type OvertimeReassignmentResult, type TimeSummary } from '../utils/timecardHours';
+import { computeEntryHours, computeTimeSummary, getOvertimeBucket, ownOtHours, type EntryHours, type OvertimeReassignmentResult, type TimeSummary } from '../utils/timecardHours';
 import { buildSplitPlan, buildSplitSavePlan, findBreaksCrossingSplits, type SplitDividerDraft, type SplitSegment } from '../utils/splitEntry';
 import { addDaysToDateKey, formatAtlanticDate, formatAtlanticDateTime, formatAtlanticDateTimeInput, formatAtlanticTime, formatDurationCompact, getAtlanticDateKey, getEntryDurationHours, groupEntriesByAtlanticDate, parseAtlanticDateTimeInput } from '../utils/time';
 import { buildTimesheetWeeks, getDisplayTimesheetWeeks, type TimesheetWeek } from '../utils/timesheetPeriods';
@@ -77,10 +77,17 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
   const reassigningEntry = entries.find((entry) => entry.id === reassigningEntryId) ?? null;
   // Per-shift regular/overtime split for this pay period, with admin overtime
   // reassignments applied. Pay-period totals above are unaffected by reassignments.
-  const employeeReassignments = employee ? otReassignments.filter((reassignment) => reassignment.userId === employee.id) : [];
-  const entryHoursResult = employee
-    ? computeEntryHours(profileEntries, new Map([[employee.id, employee]]), payPeriodSettings, new Date(), employeeReassignments)
-    : null;
+  const employeeReassignments = useMemo(
+    () => (employee ? otReassignments.filter((reassignment) => reassignment.userId === employee.id) : []),
+    [employee, otReassignments],
+  );
+  const profileEntryKey = profileEntries.map((entry) => `${entry.id}:${entry.clockIn}:${entry.clockOut ?? ''}:${entry.jobCodeId ?? ''}`).join('|');
+  const entryHoursResult = useMemo(
+    () => (employee ? computeEntryHours(profileEntries, new Map([[employee.id, employee]]), payPeriodSettings, new Date(), employeeReassignments) : null),
+    // profileEntryKey stands in for profileEntries, which is rebuilt every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [employee, employeeReassignments, payPeriodSettings, profileEntryKey],
+  );
   const reassignmentsBySourceId = new Map<string, Array<{ reassignment: OvertimeReassignment; result?: OvertimeReassignmentResult }>>();
   employeeReassignments.forEach((reassignment) => {
     const list = reassignmentsBySourceId.get(reassignment.sourceEntryId) ?? [];
@@ -344,8 +351,9 @@ export function AdminTimesheets({ adminProfile, profiles, jobSites, jobCodes, en
       )}
       {reassigningEntry && employee && !isPeriodApproved && entryHoursResult && (
         <ReassignOtModal
+          key={reassigningEntry.id}
           entry={reassigningEntry}
-          availableOtHours={Math.max(0, (entryHoursResult.byEntryId.get(reassigningEntry.id)?.otHours ?? 0) - (entryHoursResult.byEntryId.get(reassigningEntry.id)?.otReassignedInHours ?? 0))}
+          availableOtHours={ownOtHours(entryHoursResult.byEntryId.get(reassigningEntry.id))}
           targetJobs={reassignTargetJobs(reassigningEntry, profileEntries, employee, payPeriodSettings, jobById, entryHoursResult.byEntryId)}
           jobLabel={(jobCodeId) => jobDisplayNameById(jobCodeId, jobById, siteById)}
           isBusy={isBusy}
@@ -428,8 +436,8 @@ function TimesheetEntryCard({
   const otHours = hours?.otHours ?? 0;
   // Only a shift's own overtime can be reassigned; overtime it received from
   // another shift is undone from that shift instead, so moves never chain.
-  const ownOtHours = otHours - (hours?.otReassignedInHours ?? 0);
-  const canReassign = canReassignOt && canSplit && ownOtHours > OT_DISPLAY_THRESHOLD_HOURS;
+  const inHours = hours?.otReassignedInHours ?? 0;
+  const canReassign = canReassignOt && canSplit && ownOtHours(hours) > OT_DISPLAY_THRESHOLD_HOURS;
   return (
     <div className="grid grid-cols-1 gap-3 rounded-md bg-card-alt p-3 sm:grid-cols-[minmax(0,1fr)_auto]" data-entry-id={entry.id}>
       <div className="min-w-0">
@@ -443,17 +451,17 @@ function TimesheetEntryCard({
         </div>
         {entry.notes && <p className="mt-2 text-sm text-muted">{entry.notes}</p>}
         {isStrandedBreak && <p className="mt-2 rounded-md bg-warn-bg px-2 py-1 text-xs font-bold text-warning">This break is outside every work entry. Move a work entry to cover it, or edit or delete the break.</p>}
-        {entry.eventType === 'work' && (otHours > OT_DISPLAY_THRESHOLD_HOURS || (hours?.otReassignedInHours ?? 0) > OT_DISPLAY_THRESHOLD_HOURS) && (
+        {entry.eventType === 'work' && (otHours > OT_DISPLAY_THRESHOLD_HOURS || inHours > OT_DISPLAY_THRESHOLD_HOURS) && (
           <div className="mt-2 flex flex-wrap gap-2">
             {otHours > OT_DISPLAY_THRESHOLD_HOURS && <span className="rounded-full bg-warn-bg px-2 py-1 text-xs font-bold text-warning">OT {otHours.toFixed(2)}h</span>}
-            {(hours?.otReassignedInHours ?? 0) > OT_DISPLAY_THRESHOLD_HOURS && <span className="rounded-full bg-badge-neutral px-2 py-1 text-xs font-bold text-muted">Includes {hours!.otReassignedInHours.toFixed(2)}h OT reassigned from another job</span>}
+            {inHours > OT_DISPLAY_THRESHOLD_HOURS && <span className="rounded-full bg-badge-neutral px-2 py-1 text-xs font-bold text-muted">Includes {inHours.toFixed(2)}h OT reassigned from another job</span>}
           </div>
         )}
         {reassignments.map(({ reassignment, result }) => (
           <div key={reassignment.id} className={`mt-2 rounded-md px-3 py-2 text-xs font-semibold ${result?.needsReview ? 'bg-warn-bg text-warning' : 'bg-badge-neutral text-muted'}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span>{reassignment.hours.toFixed(2)}h OT reassigned to {jobLabel(reassignment.targetJobCodeId)}</span>
-              <button className="rounded-md border border-input-border px-2 py-1 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved || isBusy} title={isPeriodApproved ? 'Use Unlock Period before undoing a reassignment.' : 'Undo this reassignment'} onClick={() => onUndoReassignment(reassignment.id)}>Undo</button>
+              <button className="min-h-11 rounded-md border border-input-border px-3 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved || isBusy} aria-label={`Undo reassignment of ${reassignment.hours.toFixed(2)}h overtime to ${jobLabel(reassignment.targetJobCodeId)}`} title={isPeriodApproved ? 'Use Unlock Period before undoing a reassignment.' : 'Undo this reassignment'} onClick={() => onUndoReassignment(reassignment.id)}>Undo</button>
             </div>
             <p className="mt-1 font-normal">Reason: {reassignment.reason}</p>
             {result?.needsReview && <p className="mt-1 font-bold">Needs review: only {result.appliedHours.toFixed(2)}h could be moved after later changes. Undo it and reassign again if needed.</p>}
@@ -468,7 +476,7 @@ function TimesheetEntryCard({
           <button className="timesheet-edit-button rounded-md border border-input-border px-4 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved} title={isPeriodApproved ? 'Use Unlock Period before splitting entries.' : 'Split this entry across job codes'} onClick={onSplit}>Split</button>
         )}
         {canReassign && (
-          <button className="timesheet-edit-button rounded-md border border-input-border px-4 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved} title={isPeriodApproved ? 'Use Unlock Period before reassigning overtime.' : 'Charge this shift\'s overtime to another job'} onClick={onReassignOt}>Reassign OT</button>
+          <button className="timesheet-edit-button rounded-md border border-input-border px-4 font-bold disabled:opacity-40" type="button" disabled={isPeriodApproved || isBusy} aria-label={`Reassign overtime from ${entry.eventType === 'break' ? 'break' : jobLabel(entry.jobCodeId ?? '')} shift`} title={isPeriodApproved ? 'Use Unlock Period before reassigning overtime.' : 'Charge this shift\'s overtime to another job'} onClick={onReassignOt}>Reassign OT</button>
         )}
       </div>
     </div>
@@ -1096,6 +1104,7 @@ function reassignTargetJobs(entry: TimeEntry, periodEntries: TimeEntry[], employ
   periodEntries
     .filter((candidate) => candidate.eventType === 'work' && candidate.clockOut && candidate.jobCodeId && candidate.jobCodeId !== entry.jobCodeId)
     .filter((candidate) => getOvertimeBucket(candidate, employee, settings).key === bucketKey)
+    // periodEntries is already this pay period only, matching the calculation's same-period rule.
     .forEach((candidate) => {
       const jobId = candidate.jobCodeId as string;
       capacity.set(jobId, (capacity.get(jobId) ?? 0) + (hoursById.get(candidate.id)?.regularHours ?? 0));
@@ -1117,7 +1126,9 @@ function ReassignOtModal({ entry, availableOtHours, targetJobs, jobLabel, isBusy
   onSave: (values: { targetJobCodeId: string; hours: number; reason: string }) => void;
 }) {
   const floorHours = (value: number) => Math.floor(value * 100 + 1e-6) / 100;
-  const [targetJobCodeId, setTargetJobCodeId] = useState(targetJobs[0]?.jobId ?? '');
+  const [chosenJobCodeId, setTargetJobCodeId] = useState(targetJobs[0]?.jobId ?? '');
+  // If the data refreshes while the pop-up is open, fall back to a job that is still valid.
+  const targetJobCodeId = targetJobs.some((job) => job.jobId === chosenJobCodeId) ? chosenJobCodeId : targetJobs[0]?.jobId ?? '';
   const targetCapacity = targetJobs.find((job) => job.jobId === targetJobCodeId)?.regularHours ?? 0;
   // Never more than the shift's overtime, nor more regular hours than the target job has to swap.
   const maxHours = floorHours(Math.min(availableOtHours, targetCapacity));
@@ -1148,7 +1159,8 @@ function ReassignOtModal({ entry, availableOtHours, targetJobs, jobLabel, isBusy
                     const jobId = event.target.value;
                     const nextCapacity = targetJobs.find((job) => job.jobId === jobId)?.regularHours ?? 0;
                     change(setTargetJobCodeId)(jobId);
-                    setHoursText(floorHours(Math.min(availableOtHours, nextCapacity)).toFixed(2));
+                    const nextMax = floorHours(Math.min(availableOtHours, nextCapacity));
+                    if (!(Number(hoursText) <= nextMax)) setHoursText(nextMax.toFixed(2));
                   }}>
                     {targetJobs.map(({ jobId, regularHours }) => <option key={jobId} value={jobId}>{jobLabel(jobId)} ({floorHours(regularHours).toFixed(2)}h regular)</option>)}
                   </select>
@@ -1158,9 +1170,9 @@ function ReassignOtModal({ entry, availableOtHours, targetJobs, jobLabel, isBusy
               <div className="rounded-md border border-app-border-subtle bg-card-alt p-3">
                 <label className="block text-sm font-semibold text-muted">
                   Overtime hours to reassign (up to {maxHours.toFixed(2)}h)
-                  <input className="mt-1.5 min-h-12 w-full rounded-md border border-input-border bg-card px-3" type="number" inputMode="decimal" min="0.01" max={maxHours} step="0.01" value={hoursText} onChange={(event) => change(setHoursText)(event.target.value)} />
+                  <input aria-describedby="reassign-ot-hours-error" className="mt-1.5 min-h-12 w-full rounded-md border border-input-border bg-card px-3" type="number" inputMode="decimal" min="0.01" max={maxHours} step="0.01" value={hoursText} onChange={(event) => change(setHoursText)(event.target.value)} />
                 </label>
-                {!hoursValid && hoursText !== '' && <p className="mt-2 text-xs font-semibold text-error-text">Enter between 0.01h and {maxHours.toFixed(2)}h.</p>}
+                {!hoursValid && hoursText !== '' && <p id="reassign-ot-hours-error" className="mt-2 text-xs font-semibold text-error-text">Enter between 0.01h and {maxHours.toFixed(2)}h.</p>}
               </div>
               <div className="rounded-md border border-app-border-subtle bg-card-alt p-3">
                 <label className="block text-sm font-semibold text-muted">

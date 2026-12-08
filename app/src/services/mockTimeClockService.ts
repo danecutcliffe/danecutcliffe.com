@@ -1027,6 +1027,7 @@ export const mockTimeClockService: AdminTimeClockService = {
     if (source.eventType !== 'work') throw new Error('Overtime can only be reassigned from a work shift.');
     if (!source.clockOut) throw new Error('Close this shift before reassigning its overtime.');
     if (source.userId !== userId) throw new Error('The reassignment must belong to the shift\'s employee.');
+    if (profiles.find((profile) => profile.id === source.userId)?.workerType === 'contractor') throw new Error('Contractors do not earn overtime, so there is nothing to reassign.');
     if (source.jobCodeId === targetJobCodeId) throw new Error('Choose a different job than the one this shift is on.');
     if (!(hours > 0 && hours <= 168)) throw new Error('Enter overtime hours greater than zero.');
     if (!reason.trim()) throw new Error('Enter a reason for the reassignment.');

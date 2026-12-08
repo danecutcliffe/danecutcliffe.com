@@ -82,6 +82,9 @@ begin
   if new.user_id <> source_entry.user_id then
     raise exception 'The reassignment must belong to the shift''s employee.';
   end if;
+  if exists (select 1 from public.profiles p where p.id = source_entry.user_id and p.worker_type = 'contractor') then
+    raise exception 'Contractors do not earn overtime, so there is nothing to reassign.';
+  end if;
   if new.target_job_code_id = source_entry.job_code_id then
     raise exception 'Choose a different job than the one this shift is on.';
   end if;

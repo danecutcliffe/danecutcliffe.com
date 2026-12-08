@@ -151,8 +151,13 @@ export function buildDetailedTimecardReport({
   const openBreaks = warningScopeEntries.filter((entry) => entry.eventType === 'break' && !entry.clockOut).length;
   const missingJobCodes = workEntries.filter((entry) => !entry.jobCodeId).length;
   const visibleWorkEntryIds = new Set(workEntries.map((entry) => entry.id));
+  // Count a broken reassignment when either side of it is in this report: its source
+  // shift, or a shift of the same employee on the receiving job (a report filtered to
+  // the receiving job must still warn).
+  const visibleUserJobs = new Set(workEntries.map((entry) => `${entry.userId}|${entry.jobCodeId ?? ''}`));
   const reassignmentsNeedingReview = otReassignments.filter((reassignment) => (
-    visibleWorkEntryIds.has(reassignment.sourceEntryId) && hoursResult.reassignments.get(reassignment.id)?.needsReview
+    hoursResult.reassignments.get(reassignment.id)?.needsReview
+    && (visibleWorkEntryIds.has(reassignment.sourceEntryId) || visibleUserJobs.has(`${reassignment.userId}|${reassignment.targetJobCodeId}`))
   )).length;
 
   return {
@@ -310,7 +315,8 @@ export function buildHoursByLocationReport(params: BuildPeriodReportParams): Rep
     description: `Total (${params.periodStart} - ${params.periodEnd})`,
     regularHours: roundHours(totalRegularHours),
     otHours: roundHours(totalOtHours),
-    // Moves always net to zero across the report; shown so the column reconciles.
+    // Nets to zero for a whole employee; a report filtered by job or site shows the
+    // net overtime moved into (positive) or out of (negative) the jobs shown.
     otMoved: roundHours(sortedProperties.reduce((total, property) => total + property.otMoved, 0)),
     estPay: roundMoney(totalPay),
     totalHours: roundHours(totalHours),

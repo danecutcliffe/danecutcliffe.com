@@ -56,6 +56,7 @@ export default function App() {
   const [grossUpMultipliers, setGrossUpMultipliers] = useState<PayrollGrossUpMultiplier[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [otReassignments, setOtReassignments] = useState<OvertimeReassignment[]>([]);
+  const [otReassignmentLoadError, setOtReassignmentLoadError] = useState<string | null>(null);
   const [openWorkEntry, setOpenWorkEntry] = useState<TimeEntry | null>(null);
   const [openBreakEntry, setOpenBreakEntry] = useState<TimeEntry | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -100,7 +101,14 @@ export default function App() {
           service.getOpenBreakEntry(currentProfile.id),
           isAdmin ? service.listAuditLogs() : Promise.resolve([]),
           isAdmin ? service.listPayrollGrossUpMultipliers() : Promise.resolve([]),
-          isAdmin ? service.listOvertimeReassignments() : Promise.resolve([]),
+          // A failure here must not take down the rest of the admin screens, but it
+          // must be visible: job costs would otherwise silently ignore reassignments.
+          isAdmin
+            ? service.listOvertimeReassignments().then(
+              (rows) => { setOtReassignmentLoadError(null); return rows; },
+              (err: unknown) => { setOtReassignmentLoadError(err instanceof Error ? err.message : 'Unable to load overtime reassignments.'); return []; },
+            )
+            : Promise.resolve([]),
         ]);
         setEntries(timeEntries);
         setTimesheetApprovals(approvals);
@@ -274,6 +282,7 @@ export default function App() {
         )}
         {isLoading && !profile && <div className="rounded-md border border-app-border bg-card p-6 text-center shadow-soft"><p className="font-semibold text-muted">Loading time clock...</p></div>}
         {loadError && <div className="rounded-md border border-error-border bg-error-bg p-4 font-semibold text-error-text">{loadError}</div>}
+        {otReassignmentLoadError && <div className="rounded-md border border-error-border bg-error-bg p-4 font-semibold text-error-text" role="alert">Overtime reassignments could not be loaded, so job costs and overtime by job may not reflect them. Reload before relying on job reports. ({otReassignmentLoadError})</div>}
         {appConfig.isSupabaseRequestedButMissingConfig && (
           <div className="rounded-md border border-warn-border bg-warn-bg p-4 text-sm font-semibold text-warning">
             Live data mode is selected, but env credentials are missing. The app is using mock data.

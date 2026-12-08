@@ -14,9 +14,13 @@ function toCsv(headers: string[], rows: Array<Array<string | number | null | und
 }
 
 export function buildDetailedCsv(model: ReportModel): string {
+  // The CSV keeps a fixed column layout for payroll imports, so the optional
+  // OT Moved column (shown on screen and in XLSX) is left out. Per-row OT hours
+  // already include any reassignment.
+  const columns = model.columns.filter((column) => column.key !== 'otMoved');
   return toCsv(
-    model.columns.map((column) => column.label),
-    model.rows.map((row) => model.columns.map((column) => formatReportCell(row[column.key], column))),
+    columns.map((column) => column.label),
+    model.rows.map((row) => columns.map((column) => formatReportCell(row[column.key], column))),
   );
 }
 

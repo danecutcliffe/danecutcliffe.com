@@ -232,4 +232,16 @@ describe('mockTimeClockService production parity', () => {
     expect((await mockTimeClockService.listTimeEntries({ userId: employee.id })).find((entry) => entry.id === source.id)?.hasOtReassignment).toBe(false);
     expect((await mockTimeClockService.listOvertimeReassignments()).some((candidate) => candidate.id === reassignment.id)).toBe(false);
   });
+
+  it('refuses overtime reassignment for contractors', async () => {
+    sequence += 1;
+    await mockTimeClockService.setMockRole?.('admin');
+    const contractor = await mockTimeClockService.createProfile!({
+      email: `mock-contractor-${sequence}@example.com`, firstName: 'Mock', lastName: `Contractor${sequence}`, role: 'employee', workerType: 'contractor',
+      contractorHstApplicable: false, hourlyRate: 40, paidBreaks: false, paidBreakMinutes: 30, canAccessScopes: false, isActive: true,
+    });
+    const dayOffset = sequence * 20;
+    const source = await mockTimeClockService.createManualEntry({ userId: contractor.id, jobCodeId: 'job-orlebar', eventType: 'work', clockIn: isoAt(dayOffset, 9), clockOut: isoAt(dayOffset, 17), notes: 'Contractor shift', createdBy: 'profile-admin-1' });
+    await expect(mockTimeClockService.createOvertimeReassignment({ userId: contractor.id, sourceEntryId: source.id, targetJobCodeId: OTHER_JOB, hours: 1, reason: 'Test' })).rejects.toThrow('Contractors');
+  });
 });
