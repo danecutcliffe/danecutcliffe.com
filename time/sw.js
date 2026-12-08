@@ -1,4 +1,4 @@
-const CACHE_NAME = 'time-clock-runtime-20261111171736';
+const CACHE_NAME = 'time-clock-runtime-20261208140250';
 const STATIC_ASSETS = ['./manifest.json', './icon.svg'];
 
 self.addEventListener('install', (event) => {
